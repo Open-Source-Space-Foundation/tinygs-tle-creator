@@ -19,10 +19,15 @@ Usage:
 import argparse
 import asyncio
 import json
+import os
 
 from playwright.async_api import async_playwright
 
 DEFAULT_SAT = "PROVES_Electra"
+# Page loads per fetch: the first plus reloads when /v4/packets never arrives. A Cloudflare challenge
+# never sends it, so each attempt is one more load against a blocked page. TINYGS_FETCH_ATTEMPTS=1
+# makes a fetch exactly one page load.
+ATTEMPTS = max(1, int(os.environ.get("TINYGS_FETCH_ATTEMPTS", "3")))
 
 
 async def fetch(sat: str, out: str, auth_state: str | None = None) -> None:
@@ -61,14 +66,14 @@ async def fetch(sat: str, out: str, auth_state: str | None = None) -> None:
             timeout=60000,
         )
         # The SPA sometimes never issues /v4/packets on a slow load; reload up to
-        # twice before giving up.
-        for attempt in range(3):
+        # ATTEMPTS - 1 times before giving up.
+        for attempt in range(ATTEMPTS):
             try:
                 await asyncio.wait_for(got_packets.wait(), timeout=60)
                 break
             except asyncio.TimeoutError:
                 meta["reloads"] = attempt + 1
-                if attempt < 2:
+                if attempt < ATTEMPTS - 1:
                     await page.reload(wait_until="domcontentloaded", timeout=60000)
         await page.wait_for_timeout(3000)
         await browser.close()

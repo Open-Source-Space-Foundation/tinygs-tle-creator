@@ -187,7 +187,7 @@ leaves the import directory untouched.
   - Electra writes its own log.
   - Any other PROVES satellite routes SCID 3 frames into `electra/log.csv` via `--route`, which catches Electra frames that TinyGS misfiles.
 - `kind=raw` logs with `raw_track.py`.
-  - Maia and Taygeta (ISS deploy 12-02) are `raw` until there is a decoder for their v1.2.0 frames: each packet is logged as raw hex plus TinyGS's own decode. They have no NORAD ID yet.
+  - Maia and Taygeta (ISS deploy 12-02) are `raw` until there is a decoder for their v1.2.0 frames: each packet is logged as raw hex plus TinyGS's own decode. They have no NORAD ID yet. The Borrego step fetches them with `TINYGS_FETCH_ATTEMPTS=1` (one page load each, no reloads).
 - The wrappers skip a row, with a warning, if its slug starts with `TODO`.
 - `norad` and `f0_hz` can be `-`. Such a satellite gets no CelesTrak fetch or TLE fit.
 
