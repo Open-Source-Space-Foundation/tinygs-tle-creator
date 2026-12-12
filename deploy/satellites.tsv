@@ -10,3 +10,5 @@ key	slug	kind	norad	f0_hz
 electra	PROVES_Electra	proves	69795	437400000
 alcyone	PROVES_Alcyone	proves	-	437400000
 hucsat-1	HUCSat	raw	69794	437400000
+maia	PROVES_Maia	raw	-	437400000
+taygeta	PROVES_Taygeta	raw	-	437400000
