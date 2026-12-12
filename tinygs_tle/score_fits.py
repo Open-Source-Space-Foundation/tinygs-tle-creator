@@ -25,7 +25,15 @@ from pathlib import Path
 import numpy as np
 from sgp4.api import Satrec
 
-FIELDS = ["fit", "data_end_utc", "truth_epoch_utc", "age_h", "ref_age_h", "fit_s", "ref_s"]
+FIELDS = [
+    "fit",
+    "data_end_utc",
+    "truth_epoch_utc",
+    "age_h",
+    "ref_age_h",
+    "fit_s",
+    "ref_s",
+]
 
 
 def read_tle(path):
@@ -43,7 +51,9 @@ def epoch_jd(sat):
 
 
 def jd_iso(jd):
-    return datetime.fromtimestamp((jd - 2440587.5) * 86400.0, tz=timezone.utc).isoformat(timespec="minutes")
+    return datetime.fromtimestamp(
+        (jd - 2440587.5) * 86400.0, tz=timezone.utc
+    ).isoformat(timespec="minutes")
 
 
 def along_track_s(pred, truth, jd):
@@ -85,8 +95,12 @@ def score(fit_dir, truth):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--fits-root", required=True, type=Path)
-    ap.add_argument("--truth", required=True, help="newest CelesTrak TLE (.tle or gpredict .sat)")
-    ap.add_argument("--out", type=Path, help="score TSV (default: <fits-root>/score.tsv)")
+    ap.add_argument(
+        "--truth", required=True, help="newest CelesTrak TLE (.tle or gpredict .sat)"
+    )
+    ap.add_argument(
+        "--out", type=Path, help="score TSV (default: <fits-root>/score.tsv)"
+    )
     args = ap.parse_args()
     out = args.out or args.fits_root / "score.tsv"
     truth = read_tle(args.truth)
@@ -97,7 +111,9 @@ def main():
             for r in csv.DictReader(f, delimiter="\t"):
                 rows[(r["fit"], r["truth_epoch_utc"])] = r
     added = 0
-    for fit_dir in sorted(p for p in args.fits_root.iterdir() if (p / "fit_report.json").exists()):
+    for fit_dir in sorted(
+        p for p in args.fits_root.iterdir() if (p / "fit_report.json").exists()
+    ):
         r = score(fit_dir, truth)
         if r and (r["fit"], r["truth_epoch_utc"]) not in rows:
             rows[(r["fit"], r["truth_epoch_utc"])] = r

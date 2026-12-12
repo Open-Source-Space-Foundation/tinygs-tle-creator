@@ -76,3 +76,13 @@ does not fix the drag model. A fitted TLE needs a refit every day.
 - Neither GRC v1 nor v2 logs a frequency offset per frame. The SX1276 has a
   documented frequency-error register (0x28-0x2A in LoRa mode). The SX126x has
   an undocumented one that RadioLib reads in `getFrequencyError`.
+
+## Shadow fit
+
+`scripts/shadow_fit.sh REF DETAILS_DIR OUT_ROOT` runs the fit for real. It
+fits `dM,dn` on the last 3 days of details from the CelesTrak TLE the
+stations hold, writes `OUT_ROOT/fits/<stamp>/` and `OUT_ROOT/latest.tle`, and
+then `tinygs_tle/score_fits.py` scores every earlier fit against that TLE in
+`OUT_ROOT/score.tsv`. Each row has `fit_s` (the fit's along-track error) and
+`ref_s` (the error of the CelesTrak set it started from). The fit should
+replace CelesTrak only once `fit_s` is reliably below `ref_s`.

@@ -11,14 +11,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import helpers  # noqa: F401  (puts tinygs_tle on the import path)
-import fit_tle as ft
+from fit_tle import make_tle, parse_ref
 from test_fit_and_celestrak import ISS_L1, ISS_L2
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tinygs_tle" / "score_fits.py"
 
 
 def epoch(l1, l2):
-    s = ft.parse_ref(l1, l2)
+    s = parse_ref(l1, l2)
     return datetime(2000, 1, 1, 12, tzinfo=timezone.utc) + timedelta(
         days=s.jdsatepoch + s.jdsatepochF - 2451545.0
     )
@@ -27,11 +27,13 @@ def epoch(l1, l2):
 def write_fit(root, name, dM, data_end):
     d = root / name
     d.mkdir(parents=True)
-    ref = ft.parse_ref(ISS_L1, ISS_L2)
-    l1, l2 = ft.make_tle(ISS_L1, ISS_L2, ref, {"dM": dM})
+    ref = parse_ref(ISS_L1, ISS_L2)
+    l1, l2 = make_tle(ISS_L1, ISS_L2, ref, {"dM": dM})
     (d / "69795-doppler.tle").write_text(f"FIT\n{l1}\n{l2}\n")
     (d / "ref.tle").write_text(f"{ISS_L1}\n{ISS_L2}\n")
-    (d / "fit_report.json").write_text(json.dumps({"data_span_utc": ["", data_end.isoformat()]}))
+    (d / "fit_report.json").write_text(
+        json.dumps({"data_span_utc": ["", data_end.isoformat()]})
+    )
 
 
 class ScoreFits(unittest.TestCase):
@@ -47,7 +49,14 @@ class ScoreFits(unittest.TestCase):
 
     def run_score(self):
         subprocess.run(
-            [sys.executable, str(SCRIPT), "--fits-root", str(self.root / "fits"), "--truth", str(self.truth)],
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--fits-root",
+                str(self.root / "fits"),
+                "--truth",
+                str(self.truth),
+            ],
             check=True,
             capture_output=True,
         )
@@ -56,7 +65,9 @@ class ScoreFits(unittest.TestCase):
 
     def test_a_fit_ahead_of_truth_scores_its_offset_and_the_reference_scores_zero(self):
         # dM of 1 degree is 1/360 of a ~92.5 min orbit: about 15.4 s ahead.
-        write_fit(self.root / "fits", "a", math.radians(1.0), self.t - timedelta(days=1))
+        write_fit(
+            self.root / "fits", "a", math.radians(1.0), self.t - timedelta(days=1)
+        )
         (row,) = self.run_score()
         period_s = 86400.0 / 15.48933372
         self.assertAlmostEqual(float(row["fit_s"]), period_s / 360.0, delta=0.5)
