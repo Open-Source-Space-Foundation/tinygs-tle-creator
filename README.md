@@ -187,6 +187,7 @@ leaves the import directory untouched.
   - Electra writes its own log.
   - Any other PROVES satellite routes SCID 3 frames into `electra/log.csv` via `--route`, which catches Electra frames that TinyGS misfiles.
 - `kind=raw` logs with `raw_track.py`.
+  - Maia and Taygeta (ISS deploy 12-02) are `raw` until there is a decoder for their v1.2.0 frames: each packet is logged as raw hex plus TinyGS's own decode. They have no NORAD ID yet. The Borrego step fetches them with `TINYGS_FETCH_ATTEMPTS=1` (one page load each, no reloads).
 - The wrappers skip a row, with a warning, if its slug starts with `TODO`.
 - `norad` and `f0_hz` can be `-`. Such a satellite gets no CelesTrak fetch or TLE fit.
 
@@ -318,8 +319,25 @@ scripts/cloud.sh save      # commit new raw/ snapshots and details/ to tinygs-ar
 - `.claude/hooks/stop-save.sh` runs `save` after every turn, so nothing needs to be saved by hand. It does nothing when there is nothing new.
 - Only write-once files are committed (`<key>/raw/...json.gz`, `<key>/details/<id>.json`), so concurrent sessions never conflict. `log.csv` and fits are rebuilt from `raw/`.
 - To fold the cloud archive into the NVMe: check out `tinygs-archive` and `rsync -a --ignore-existing --exclude README.md <checkout>/ "$DATA_ROOT/"`.
-- Cloud runs fetch **only Electra** by default, to keep TinyGS page loads (and rate-limit risk) down; set `TINYGS_CLOUD_SATS="electra alcyone hucsat-1"` for more. The Mac mini still polls everything in `deploy/satellites.tsv`. Electra frames that TinyGS files under Alcyone are only picked up when `alcyone` is included.
+- Cloud runs fetch **only Electra** by default, to keep TinyGS page loads (and rate-limit risk) down; set `TINYGS_CLOUD_SATS="electra alcyone hucsat-1"` for more. The Borrego scrape fetches `maia taygeta` in a second, non-blocking step after Electra. The Mac mini still polls everything in `deploy/satellites.tsv`. Electra frames that TinyGS files under Alcyone are only picked up when `alcyone` is included.
 - TinyGS only returns the latest 50 packets per satellite, so occasional cloud runs supplement the Mac mini's 30-minute schedule; they don't replace it.
+
+### Electra scraper for the LA station (`electra_ops.py`)
+
+`tinygs_tle/electra_ops.py` is the TinyGS side of the LA station's repo-as-bus protocol: it scrapes Electra only, predicts LA passes, watches `ops/uplinks/` on proves-electra-ops `main`, and writes `ops/scraper/STATUS.md`, `ops/scraper/la-passes.json` and `passes/<pass>/tinygs/` (summary.json, receptions.csv, frames.csv, README.md) to a proves-electra-ops branch (`ELECTRA_OPS_BRANCH`).
+
+```sh
+scripts/electra_ops.sh start    # start the loop in the background unless it's already running
+scripts/electra_ops.sh status   # running? + log tail
+.venv/bin/python tinygs_tle/electra_ops.py predict|scrape|analyze|tick   # one step by hand
+```
+
+- Scrapes every 45 min, plus at LOS+15 min and one orbit later for every LA pass, and every 20 min inside an armed uplink window (AOS-95 min to the latest `expect[].until` + 2 h). A scrape is one TinyGS page load; never more often than every 8 min.
+- After each scrape, up to 15 per-station detail page loads (1/min), packets in pass/uplink windows first.
+- Pass prediction: newest CelesTrak TLE for 69795, skyfield, horizon 0 deg, refreshed daily.
+- Beacon decode reads `CurrentSequenceNumber` at channel bytes 65-69 (TinyGS's `reserved`), not `SeqNumLora`.
+- Every loop tick runs `scripts/cloud.sh save`, so raw snapshots and detail files go to the `tinygs-archive` branch as they arrive.
+- The container is ephemeral: restart the loop with `scripts/electra_ops.sh start` in a new session. State lives in `data/cloud/proves/tinygs/electra_ops_state.json`; pass results are rebuilt from what has been scraped.
 
 ## Current known results
 
