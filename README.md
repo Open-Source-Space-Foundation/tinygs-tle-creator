@@ -59,6 +59,8 @@ tinygs_fetch.py  ──► tinygs_packets_latest.json ──► proves_track.py 
 | `tinygs_tle/proves_track.py` | dedupes newly-fetched packets into a CSV log (`data/log.csv`), with basic health alerts (reboot, uplink activity, non-beacon frames) |
 | `tinygs_tle/tinygs_details_batch.py` | rate-limited (1 page load/min, 25/run) fetch of per-packet detail JSON for log entries that don't have one yet |
 | `tinygs_tle/tinygs_packet_detail.py` | fetches one packet's detail JSON (per-station doppler, `frequency_error`, rssi, snr, `usec_time`) |
+| `tinygs_tle/tinygs_station_batch.py` | paced (1 page/min minimum, 25/run hard cap, one worker, shared details lockfile, back-off and Retry-After, resumable) fetch of public station profile pages for the stations in the Electra packet details; `make`-less, run via `scripts/cloud.sh stations` |
+| `tinygs_tle/tinygs_station_profile.py` | loads one station profile page and captures every `api.tinygs.com` response; flags access challenges (403/429/503, `cf-mitigated`, "Just a moment"). The default URL template is unverified until a pilot run |
 | `tinygs_tle/fit_tle.py` | the actual orbit-determination fitter — turns `data/details/*.json` into a TLE |
 
 ## The Doppler observable

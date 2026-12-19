@@ -4,6 +4,8 @@
 #
 #   scripts/cloud.sh cycle     one fetch + archive + track pass (scripts/cycle.sh)
 #   scripts/cloud.sh details   one rate-limited detail batch (scripts/details.sh)
+#   scripts/cloud.sh stations  one paced batch of station profile pages (scripts/stations.sh;
+#                              TINYGS_STATIONS_MAX_PER_RUN, default 5, hard cap 25)
 #   scripts/cloud.sh save      commit new raw snapshots and details to the archive
 #                              branch and push (run by the Stop hook every turn)
 #
@@ -49,11 +51,11 @@ prepare_root() {
     "$REPO/deploy/satellites.tsv" >"$TINYGS_SATS_TSV"
 }
 
-# Paths (relative to $ROOT) of the write-once files: raw snapshots and details.
+# Paths (relative to $ROOT) of the write-once files: raw snapshots, details and station profiles.
 archivable() {
   [[ -d "$ROOT" ]] || return 0
   (cd "$ROOT" && find . -mindepth 3 -type f \
-    \( -path './*/raw/*.json.gz' -o -path './*/details/*.json' \) | sed 's#^\./##' | LC_ALL=C sort)
+    \( -path './*/raw/*.json.gz' -o -path './*/details/*.json' -o -path './*/stations/*.json' \) | sed 's#^\./##' | LC_ALL=C sort)
 }
 
 push_with_retry() {
@@ -72,14 +74,8 @@ push_with_retry() {
   return 1
 }
 
-save() {
-  local files new=() f n_raw=0 n_det=0
-  files="$(archivable)"
-  if [[ -z "$files" ]]; then
-    say "nothing scraped yet; nothing to save"
-    return 0
-  fi
-
+# Clone (first time) or fast-forward the local archive clone. Fails if unreachable.
+sync_archive() {
   if [[ ! -d "$ARCHIVE_CLONE/.git" ]]; then
     mkdir -p "$(dirname "$ARCHIVE_CLONE")"
     if ! git clone -q --depth 1 --single-branch --branch "$ARCHIVE_BRANCH" \
@@ -92,13 +88,24 @@ save() {
   else
     git -C "$ARCHIVE_CLONE" pull -q --rebase origin "$ARCHIVE_BRANCH" 2>/dev/null || true
   fi
+}
+
+save() {
+  local files new=() f n_raw=0 n_det=0 n_sta=0
+  files="$(archivable)"
+  if [[ -z "$files" ]]; then
+    say "nothing scraped yet; nothing to save"
+    return 0
+  fi
+
+  sync_archive || return 1
 
   while IFS= read -r f; do
     [[ -e "$ARCHIVE_CLONE/$f" ]] && continue # write-once: never overwrite
     mkdir -p "$ARCHIVE_CLONE/$(dirname "$f")"
     cp "$ROOT/$f" "$ARCHIVE_CLONE/$f"
     new+=("$f")
-    case "$f" in */raw/*) n_raw=$((n_raw + 1)) ;; *) n_det=$((n_det + 1)) ;; esac
+    case "$f" in */raw/*) n_raw=$((n_raw + 1)) ;; */stations/*) n_sta=$((n_sta + 1)) ;; *) n_det=$((n_det + 1)) ;; esac
   done <<<"$files"
 
   if [[ ${#new[@]} -eq 0 ]] && git -C "$ARCHIVE_CLONE" diff --quiet "origin/$ARCHIVE_BRANCH" HEAD 2>/dev/null; then
@@ -107,12 +114,12 @@ save() {
 
   if [[ ${#new[@]} -gt 0 ]]; then
     git -C "$ARCHIVE_CLONE" add -- "${new[@]}"
-    git -C "$ARCHIVE_CLONE" commit -q -m "Archive $n_raw snapshot(s) and $n_det detail file(s) from a cloud session" \
+    git -C "$ARCHIVE_CLONE" commit -q -m "Archive $n_raw snapshot(s), $n_det detail file(s) and $n_sta station profile(s) from a cloud session" \
       -m "Session: ${CLAUDE_CODE_REMOTE_SESSION_ID:-unknown}"
   fi
 
   if push_with_retry; then
-    say "saved $n_raw snapshot(s) and $n_det detail file(s) to $ARCHIVE_BRANCH"
+    say "saved $n_raw snapshot(s), $n_det detail file(s) and $n_sta station profile(s) to $ARCHIVE_BRANCH"
   else
     say "push to $ARCHIVE_REPO ($ARCHIVE_BRANCH) failed; committed locally in $ARCHIVE_CLONE, will retry on the next save"
     return 1
@@ -128,11 +135,19 @@ case "${1:-}" in
     prepare_root
     exec "$REPO/scripts/details.sh"
     ;;
+  stations)
+    prepare_root
+    # The queue is built from the archive's details (the volume holds only recent ones),
+    # and profiles already archived count as cached. Without the archive, the volume's
+    # own details are used and nothing archived is skipped.
+    if sync_archive; then export TINYGS_ARCHIVE_CLONE="$ARCHIVE_CLONE"; else unset TINYGS_ARCHIVE_CLONE; fi
+    exec "$REPO/scripts/stations.sh"
+    ;;
   save)
     save
     ;;
   *)
-    sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2
     exit 2
     ;;
 esac
