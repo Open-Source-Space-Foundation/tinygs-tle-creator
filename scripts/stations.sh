@@ -9,7 +9,8 @@
 # archive clone's copy (TINYGS_ARCHIVE_CLONE). Profiles land in
 # $ROOT/electra/stations/ and are write-once.
 #
-# Exit: tinygs_station_batch.py's exit code (1 = stopped or in back-off), 3 drive missing.
+# Exit: tinygs_station_batch.py's exit code (1 stopped on a challenge or error, 4 refused inside
+# a back-off window, nothing loaded), 3 drive missing.
 { # whole script parsed before it runs
 set -euo pipefail
 JOB=stations

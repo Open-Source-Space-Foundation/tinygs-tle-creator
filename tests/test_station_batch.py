@@ -278,7 +278,7 @@ class Stops(Base):
         )
         f = FakeFetcher(self.clock)
         self.clock.t += timedelta(hours=23)
-        self.assertEqual(self.go(f), 1)
+        self.assertEqual(self.go(f), tsb.EXIT_IN_BACKOFF)
         self.assertEqual(f.urls, [])
         self.clock.t += timedelta(hours=2)
         self.assertEqual(self.go(f), 0)

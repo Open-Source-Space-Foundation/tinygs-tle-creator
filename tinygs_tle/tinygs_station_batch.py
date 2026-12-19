@@ -22,8 +22,9 @@ Politeness is enforced in code, not by convention:
 The state file (attempts, failures, last fetch time, backoff_until) lets a
 queue of ~800 stations resume across days.
 
-Exit: 0 clean (or nothing to do, or lock held), 1 stopped on a challenge or
-error, or refused to start inside a back-off window, 2 bad arguments.
+Exit: 0 clean (or nothing to do, or lock held), 1 this run stopped on a
+challenge or error, 2 bad arguments, 4 refused to start inside a back-off
+window (nothing was loaded, so callers must not treat it as a new stop).
 
 Usage:
     tinygs_station_batch.py --details-dir DIR [--details-dir DIR ...]
@@ -46,6 +47,8 @@ from urllib.parse import quote
 
 import tinygs_station_profile as profile
 
+EXIT_STOPPED = 1
+EXIT_IN_BACKOFF = 4
 MIN_SPACING_S = 60
 MAX_PER_RUN_CAP = 25
 STALE_LOCK_S = 2400  # same as tinygs_details_batch.py
@@ -239,7 +242,7 @@ def run(
     state = load_state(state_path)
     if state["backoff_until"] and _parse_iso(state["backoff_until"]) > now():
         print(f"stations: in back-off until {state['backoff_until']}, not starting")
-        return 1
+        return EXIT_IN_BACKOFF
     if not acquire_lock(lockfile):
         print("stations: batch already running, skipping")
         return 0
@@ -276,7 +279,7 @@ def run(
                     f"stations: STOPPED ({stop}); back-off until {state['backoff_until']}",
                     file=sys.stderr,
                 )
-                return 1
+                return EXIT_STOPPED
             if kind == "list":
                 path = os.path.join(
                     out_dir, "_list", f"list-{capture['fetched_at']}.json"
