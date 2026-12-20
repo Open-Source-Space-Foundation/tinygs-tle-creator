@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 import helpers  # noqa: F401  (sets sys.path)
@@ -13,6 +14,9 @@ import tinygs_station_batch as tsb
 import tinygs_station_profile as tsp
 
 T0 = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+GOOD_API = [
+    {"url": "https://api.tinygs.com/v1/station/x", "status": 200, "json": {"ok": 1}}
+]
 
 
 class Clock:
@@ -43,7 +47,7 @@ class FakeFetcher:
         return {
             "fetched_at": "2026-12-20T12:00:00Z",
             "document_status": 200,
-            "api": [],
+            "api": GOOD_API,
             "challenge": None,
         }
 
@@ -75,6 +79,9 @@ class Base(unittest.TestCase):
         self.state, self.lock = f"{d}/state.json", f"{d}/.details_batch.lock"
         os.makedirs(self.details)
         self.clock = Clock()
+        patch = mock.patch.object(tsp, "TEMPLATE_VERIFIED", True)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def write_details(self, name, stations):
         with open(f"{self.details}/{name}.json", "w") as f:
@@ -186,6 +193,54 @@ class Fetching(Base):
         gaps = [(b - a).total_seconds() for a, b in zip(f.times, f.times[1:])]
         self.assertTrue(all(g >= 60 for g in gaps), gaps)
 
+    def test_first_fetch_of_a_run_waits_the_full_spacing(self):
+        self.write_details("p1", [station("a", 1)])
+        self.go(FakeFetcher(self.clock))
+        self.assertEqual(self.clock.slept, [60])
+
+    def test_no_wait_when_nothing_to_fetch(self):
+        self.write_details("p1", [station("a", 1)])
+        self.go(FakeFetcher(self.clock))
+        self.clock.slept.clear()
+        self.go(FakeFetcher(self.clock))
+        self.assertEqual(self.clock.slept, [])
+
+    def test_list_page_skipped_once_captured(self):
+        self.write_details("p1", [station(f"s{i}", i) for i in range(3)])
+        f = FakeFetcher(self.clock)
+        self.go(f, max_per_run=1, list_page="https://example.test/list")
+        self.go(f, max_per_run=2, list_page="https://example.test/list")
+        self.assertEqual(f.urls.count("https://example.test/list"), 1)
+        self.assertEqual(len(f.urls), 3)
+
+    def test_list_page_in_seen_dir_is_skipped(self):
+        self.write_details("p1", [station("a", 1)])
+        seen = f"{self.d}/seen"
+        os.makedirs(f"{seen}/_list")
+        open(f"{seen}/_list/list-2026-12-19T00:00:00Z.json", "w").close()
+        f = FakeFetcher(self.clock)
+        self.go(f, seen_dirs=[seen], list_page="https://example.test/list")
+        self.assertEqual(len(f.urls), 1)
+
+    def test_pilot_captures_do_not_count_as_cached(self):
+        self.write_details("p1", [station("a", 1), station("b", 2)])
+        with mock.patch.object(tsp, "TEMPLATE_VERIFIED", False):
+            f = FakeFetcher(self.clock)
+            self.assertEqual(self.go(f), 0)
+            self.assertEqual(self.cached(), [])
+            self.assertEqual(
+                sorted(os.listdir(f"{self.out}/_pilot")),
+                [tsb.cache_name("a@1"), tsb.cache_name("b@2")],
+            )
+            self.go(f)  # still uncached, so fetched again
+            self.assertEqual(len(f.urls), 4)
+
+    def test_lock_removal_tolerates_a_missing_lockfile(self):
+        self.write_details("p1", [station("a", 1)])
+        self.assertEqual(
+            self.go(lambda u: (os.remove(self.lock), FakeFetcher(self.clock)(u))[1]), 0
+        )
+
     def test_spacing_holds_across_runs(self):
         self.write_details("p1", [station(f"s{i}", i) for i in range(3)])
         f = FakeFetcher(self.clock)
@@ -245,14 +300,59 @@ class Stops(Base):
         )
         self.assertEqual((st["attempts"], st["failures"], st["fetched"]), (2, 1, 1))
 
-    def test_retry_after_wins_over_default(self):
-        rc, _ = self.stopped(
-            {"challenge": {"reason": "http 429", "retry_after_s": 7200}, "api": []}
-        )
+    def test_long_retry_after_wins_over_default(self):
+        self.stopped({"challenge": {"reason": "http 429", "retry_after_s": 3 * 86400}})
         st = tsb.load_state(self.state)
         self.assertEqual(
-            st["backoff_until"], tsb._iso(self.clock.now() + timedelta(hours=2))
+            st["backoff_until"], tsb._iso(self.clock.now() + timedelta(days=3))
         )
+
+    def test_short_retry_after_never_shortens_backoff(self):
+        self.stopped({"challenge": {"reason": "http 429", "retry_after_s": 7200}})
+        st = tsb.load_state(self.state)
+        self.assertEqual(
+            st["backoff_until"], tsb._iso(self.clock.now() + timedelta(hours=24))
+        )
+
+    def test_unusable_pages_stop_uncached(self):
+        spa_200 = {"document_status": 200, "challenge": None}
+        for api in (
+            [],
+            [{"url": "https://api.tinygs.com/v1/s", "status": 404, "json": {}}],
+            [{"url": "https://api.tinygs.com/v1/s", "status": 500, "error": "x"}],
+            [
+                {
+                    "url": "https://api.tinygs.com/v1/s",
+                    "status": 200,
+                    "error": "not json",
+                }
+            ],
+            [{"url": "https://cdn.example/x", "status": 200, "json": {}}],
+        ):
+            self.setUp()
+            self.write_details("p1", [station(f"s{i}", i) for i in range(5)])
+            rc, f = self.stopped({**spa_200, "api": api}, n=1)
+            self.assertEqual((rc, len(f.urls), self.cached()), (1, 1, []), api)
+            self.assertTrue(os.path.exists(self.state))
+            self.assertIsNotNone(tsb.load_state(self.state)["backoff_until"])
+
+    def test_one_good_api_among_bad_is_usable(self):
+        bad = {"url": "https://api.tinygs.com/v1/s", "status": 404, "json": {}}
+        f = FakeFetcher(
+            self.clock, {1: {"document_status": 200, "api": [bad, *GOOD_API]}}
+        )
+        self.assertEqual(self.go(f, max_per_run=1), 0)
+        self.assertEqual(len(self.cached()), 1)
+
+    def test_state_saved_before_the_cache_write(self):
+        def boom(url):
+            raise RuntimeError("killed mid-fetch")
+
+        with self.assertRaises(RuntimeError):
+            self.go(boom)
+        st = tsb.load_state(self.state)
+        self.assertEqual(st["attempts"], 1)
+        self.assertIsNotNone(st["last_fetch_at"])
 
     def test_error_and_http_404_stop(self):
         for cap in (

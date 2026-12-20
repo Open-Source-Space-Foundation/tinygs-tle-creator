@@ -140,6 +140,7 @@ case "${1:-}" in
     # The queue is built from the archive's details (the volume holds only recent ones),
     # and profiles already archived count as cached. Without the archive, the volume's
     # own details are used and nothing archived is skipped.
+    export GIT_TERMINAL_PROMPT=0 # an unattended archive sync must fail, never wait for credentials
     if sync_archive; then export TINYGS_ARCHIVE_CLONE="$ARCHIVE_CLONE"; else unset TINYGS_ARCHIVE_CLONE; fi
     exec "$REPO/scripts/stations.sh"
     ;;

@@ -7,7 +7,8 @@
 #
 # Queue source: Electra packet details on the data volume plus, when set, the
 # archive clone's copy (TINYGS_ARCHIVE_CLONE). Profiles land in
-# $ROOT/electra/stations/ and are write-once.
+# $ROOT/electra/stations/ and are write-once. While the URL template is unverified
+# (tinygs_station_profile.TEMPLATE_VERIFIED) they go to stations/_pilot/ and count as not cached.
 #
 # Exit: tinygs_station_batch.py's exit code (1 stopped on a challenge or error, 4 refused inside
 # a back-off window, nothing loaded), 3 drive missing.
@@ -35,10 +36,10 @@ fi
 [[ -n "${TINYGS_STATIONS_LIST_PAGE:-}" ]] && args+=(--list-page "$TINYGS_STATIONS_LIST_PAGE")
 [[ -n "${TINYGS_STATIONS_URL_TEMPLATE:-}" ]] && args+=(--url-template "$TINYGS_STATIONS_URL_TEMPLATE")
 
-before="$(find "$ROOT/$KEY/stations" -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')"
+before="$(find "$ROOT/$KEY/stations" -type f -name '*.json' | wc -l | tr -d ' ')"
 rc=0
 py tinygs_station_batch.py "${args[@]}" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} || rc=$?
-after="$(find "$ROOT/$KEY/stations" -maxdepth 1 -type f -name '*.json' | wc -l | tr -d ' ')"
+after="$(find "$ROOT/$KEY/stations" -type f -name '*.json' | wc -l | tr -d ' ')"
 
 ok=false
 [[ $rc -eq 0 ]] && ok=true

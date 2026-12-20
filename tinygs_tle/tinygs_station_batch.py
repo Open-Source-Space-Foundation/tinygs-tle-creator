@@ -16,8 +16,17 @@ Politeness is enforced in code, not by convention:
   * the first challenge or error stops the run at once. The state file then
     holds `backoff_until` (Retry-After if the server sent one, else 24 h,
     doubling per consecutive stop, capped at 7 days) and no run starts before it;
+    a short Retry-After never shortens that back-off;
+  * a capture counts as a profile only if some api.tinygs.com response has
+    status 200 and a JSON body (an SPA answers 200 for any route, so the
+    document status proves nothing); anything else stops the run uncached;
+  * while profile.TEMPLATE_VERIFIED is False, captures go to OUT_DIR/_pilot/,
+    which is not a cache: pilot pages are reviewed before anything counts;
+  * the first fetch of a run waits one full --spacing-s, because the details
+    collector may have loaded a page just before it released the lock;
   * --list-page URL loads one list page (e.g. a stations map) first, saves
-    every api response, and counts toward --max-per-run and the spacing.
+    every api response, counts toward --max-per-run and the spacing, and is
+    skipped once a list capture exists.
 
 The state file (attempts, failures, last fetch time, backoff_until) lets a
 queue of ~800 stations resume across days.
@@ -37,6 +46,7 @@ Usage:
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -175,10 +185,9 @@ def write_json_atomic(path: str, doc) -> None:
 def record_stop(state: dict, stop: Stop, now: datetime) -> None:
     state["failures"] += 1
     state["consecutive_stops"] += 1
+    wait = min(BACKOFF_BASE * 2 ** (state["consecutive_stops"] - 1), BACKOFF_CAP)
     if stop.retry_after_s is not None:
-        wait = timedelta(seconds=stop.retry_after_s)
-    else:
-        wait = min(BACKOFF_BASE * 2 ** (state["consecutive_stops"] - 1), BACKOFF_CAP)
+        wait = max(wait, timedelta(seconds=stop.retry_after_s))
     state["backoff_until"] = _iso(now + wait)
     state["last_stop"] = {"at": _iso(now), "reason": str(stop)}
 
@@ -186,8 +195,18 @@ def record_stop(state: dict, stop: Stop, now: datetime) -> None:
 # --- run --------------------------------------------------------------------
 
 
+def has_usable_api(capture: dict) -> bool:
+    return any(
+        isinstance(a, dict)
+        and "api.tinygs.com" in str(a.get("url", ""))
+        and a.get("status") == 200
+        and "json" in a
+        for a in capture.get("api") or []
+    )
+
+
 def judge(capture: dict) -> None:
-    """Raise Stop unless the capture is a usable page."""
+    """Raise Stop unless the capture is a usable profile (see module doc)."""
     ch = capture.get("challenge")
     if ch:
         raise Stop(f"challenge: {ch['reason']}", ch.get("retry_after_s"))
@@ -196,6 +215,8 @@ def judge(capture: dict) -> None:
     status = capture.get("document_status")
     if isinstance(status, int) and status >= 400:
         raise Stop(f"document status {status}")
+    if not has_usable_api(capture):
+        raise Stop("no api.tinygs.com response with status 200 and a JSON body")
 
 
 def acquire_lock(lockfile: str) -> bool:
@@ -212,6 +233,16 @@ def acquire_lock(lockfile: str) -> bool:
     with os.fdopen(fd, "w") as f:
         f.write(str(os.getpid()))
     return True
+
+
+def list_captured(out_dir: str, seen_dirs: list[str]) -> bool:
+    return any(
+        fn.startswith("list-") and fn.endswith(".json")
+        for d in [out_dir, *seen_dirs]
+        for sub in ("_list", "_pilot")
+        if os.path.isdir(os.path.join(d, sub))
+        for fn in os.listdir(os.path.join(d, sub))
+    )
 
 
 def validate(max_per_run: int, spacing_s: int) -> None:
@@ -251,24 +282,26 @@ def run(
         queue = [
             k for k in build_queue(details_dirs) if not is_cached(k, out_dir, seen_dirs)
         ]
-        jobs = ([("list", list_page)] if list_page else []) + [
+        want_list = list_page and not list_captured(out_dir, seen_dirs)
+        jobs = ([("list", list_page)] if want_list else []) + [
             ("station", k) for k in queue
         ]
         jobs = jobs[:max_per_run]
         print(f"stations: {len(queue)} uncached, running {len(jobs)}")
-        for kind, target in jobs:
-            if state["last_fetch_at"]:
-                wait = (
-                    spacing_s
-                    - (now() - _parse_iso(state["last_fetch_at"])).total_seconds()
-                )
-                if wait > 0:
-                    sleep(wait)
+        pilot = not profile.TEMPLATE_VERIFIED
+        for i, (kind, target) in enumerate(jobs):
+            wait = spacing_s
+            if i > 0 and state["last_fetch_at"]:
+                since = (now() - _parse_iso(state["last_fetch_at"])).total_seconds()
+                wait = spacing_s - since
+            if wait > 0:
+                sleep(wait)
             url = (
                 target if kind == "list" else profile.station_url(url_template, target)
             )
             state["attempts"] += 1
             state["last_fetch_at"] = _iso(now())
+            write_json_atomic(state_path, state)
             try:
                 capture = fetch(url)
                 judge(capture)
@@ -280,12 +313,13 @@ def run(
                     file=sys.stderr,
                 )
                 return EXIT_STOPPED
+            sub = "_pilot" if pilot else ""
             if kind == "list":
                 path = os.path.join(
-                    out_dir, "_list", f"list-{capture['fetched_at']}.json"
+                    out_dir, sub or "_list", f"list-{capture['fetched_at']}.json"
                 )
             else:
-                path = os.path.join(out_dir, cache_name(target))
+                path = os.path.join(out_dir, sub, cache_name(target))
                 capture["station_key"] = target
             write_json_atomic(path, capture)
             state["fetched"] += 1
@@ -293,10 +327,12 @@ def run(
             state["backoff_until"] = None
             write_json_atomic(state_path, state)
             fetched += 1
-            os.utime(lockfile, None)
+            with contextlib.suppress(FileNotFoundError):
+                os.utime(lockfile, None)
             print(f"  {kind} {fetched}/{len(jobs)}: ok")
     finally:
-        os.remove(lockfile)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(lockfile)
     print(f"stations: {fetched} fetched")
     return 0
 
