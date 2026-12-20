@@ -2,21 +2,22 @@
 """Load one public TinyGS station profile page and capture every api.tinygs.com response.
 
 Same headless-browser route as tinygs_packet_detail.py, but anonymous unless
---auth-state is passed (a public page should not need the login; whether it does
-is a pilot question). The result is one dict: the page's final URL, title and fetch time, the status of
+--auth-state is passed (the 12-20 pilot showed a station page needs no login). The result is one dict: the page's final URL, title and fetch time, the status of
 the document, every api.tinygs.com response (url, status, JSON body or error),
 and `challenge` when TinyGS looks like it is gating us (403/429/503, a
 `cf-mitigated` header, a "Just a moment" title), with Retry-After in seconds
 when the server sent it.
 
-DEFAULT_URL_TEMPLATE is UNVERIFIED: nobody has loaded a station page with this
-collector yet. The first pilot run confirms or corrects it; every capture says
-`template_verified: false` until then.
+DEFAULT_URL_TEMPLATE was verified by the 12-20 pilot (5 of 5 pages loaded
+anonymously, each with a 200 JSON /v3/station/NAME@USERID response).
 
-Privacy: sanitize_capture() keeps only station-scoped api responses, drops
-user/auth endpoints, redacts credential-like keys and rounds coordinates to 2
-decimals. fetch_page() returns the raw capture; every caller that stores one
-runs it through sanitize_capture() first.
+Privacy: for a station page, sanitize_capture() keeps only the
+/v<n>/station/NAME@USERID response and, from its body, only PROFILE_FIELDS
+(pictures become a count). Location, local IP, Wi-Fi RSSI and every other field
+are dropped. For the list page it keeps station-scoped responses, drops
+user/auth endpoints, redacts credential-like keys and rounds coordinates.
+fetch_page() returns the raw capture; every caller that stores one runs it
+through sanitize_capture() first.
 
 Usage:
     tinygs_station_profile.py NAME@USERID [--url-template URL] [--out FILE]
@@ -31,10 +32,15 @@ import os
 import re
 import sys
 from datetime import datetime, timezone
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 DEFAULT_URL_TEMPLATE = "https://app.tinygs.com/station/{name}@{user_id}"
-TEMPLATE_VERIFIED = False
+# Station setup fields the 12-20 pilot found on /v3/station/{key}; nothing else is stored.
+PROFILE_FIELDS = (
+    "antenna", "antennaBand", "description", "version", "status", "test", "tx",
+    "creationDate", "lastSeen", "confirmedPackets", "telemetryPackets",
+)  # fmt: skip
+STATION_PATH = re.compile(r"/v\d+/station/([^/]+)")
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
@@ -72,11 +78,6 @@ def station_url(template: str, key: str) -> str:
     return template.format(name=quote(name, safe=""), user_id=quote(user_id, safe=""))
 
 
-def url_has_key(url: str, key: str) -> bool:
-    """True if `url` names station `key` (NAME@USERID), URL-encoded or not."""
-    return any(v in url for v in (key, quote(key, safe="@"), quote(key, safe="")))
-
-
 def _segments(url: str) -> list[str]:
     return [s.lower() for s in urlsplit(url).path.split("/") if s]
 
@@ -84,17 +85,27 @@ def _segments(url: str) -> list[str]:
 def station_scoped(url: str, key: str | None) -> bool:
     """Keep a response only if it is about the station(s) asked for.
 
-    A user/auth/session path is never kept. For a station job (`key` given) the URL
-    must name the key or have a `station` path segment; for the list job (`key` None)
-    a `station` or `stations` segment is enough.
+    For a station job (`key` given) only the station endpoint /v<n>/station/KEY
+    counts. For the list job (`key` None) a `station` or `stations` path segment
+    is enough, and a user/auth/session path never is.
     """
-    segs = _segments(url)
-    if "api.tinygs.com" not in url or PRIVATE_SEGMENTS & set(segs):
+    if "api.tinygs.com" not in url:
         return False
-    if key is not None and url_has_key(url, key):
-        return True
-    wanted = {"station"} if key is not None else {"station", "stations"}
-    return bool(wanted & set(segs))
+    if key is not None:
+        m = STATION_PATH.fullmatch(urlsplit(url).path)
+        return bool(m) and unquote(m.group(1)) == key
+    segs = set(_segments(url))
+    return not PRIVATE_SEGMENTS & segs and bool({"station", "stations"} & segs)
+
+
+def profile_fields(body):
+    """PROFILE_FIELDS of a station body, with `pictures` reduced to `pictures_count`."""
+    if not isinstance(body, dict):
+        return {}
+    out = {k: body[k] for k in PROFILE_FIELDS if k in body}
+    if isinstance(body.get("pictures"), list):
+        out["pictures_count"] = len(body["pictures"])
+    return out
 
 
 def redact(value, rounding: bool = False):
@@ -113,6 +124,12 @@ def redact(value, rounding: bool = False):
     return value
 
 
+def bare_url(url: str) -> str:
+    """`url` without query, fragment or ;params."""
+    parts = urlsplit(url)
+    return parts._replace(path=parts.path.split(";")[0], query="", fragment="").geturl()
+
+
 def sanitize_capture(capture: dict, key: str | None) -> dict:
     """The capture reduced to what may be stored (see module doc). `key` None = list page."""
     kept = []
@@ -121,30 +138,21 @@ def sanitize_capture(capture: dict, key: str | None) -> dict:
             continue
         entry = {
             **a,
-            "url": urlsplit(a["url"])._replace(query="", fragment="").geturl(),
+            "url": bare_url(a["url"]),
         }
         if "json" in entry:
-            entry["json"] = redact(entry["json"])
+            entry["json"] = (
+                redact(entry["json"]) if key is None else profile_fields(entry["json"])
+            )
         kept.append(entry)
-    return {
+    out = {
         **capture,
         "api": kept,
         "api_dropped": len(capture.get("api") or []) - len(kept),
     }
-
-
-def json_paths(value, prefix: str = "") -> list[str]:
-    """Sorted key paths of a JSON value, lists collapsed to `[]`, no values."""
-    paths = set()
-    if isinstance(value, dict):
-        for k, v in value.items():
-            paths |= set(json_paths(v, f"{prefix}.{k}" if prefix else str(k))) or {
-                f"{prefix}.{k}" if prefix else str(k)
-            }
-    elif isinstance(value, list):
-        for v in value:
-            paths |= set(json_paths(v, f"{prefix}[]")) or {f"{prefix}[]"}
-    return sorted(paths)
+    if "final_url" in out:
+        out["final_url"] = bare_url(out["final_url"])
+    return out
 
 
 def parse_retry_after(value: str | None, now: datetime | None = None) -> int | None:
@@ -232,7 +240,6 @@ async def _capture(url: str, auth_state: str | None) -> dict:
 
     result = {
         "url_requested": url,
-        "template_verified": TEMPLATE_VERIFIED,
         "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     async with async_playwright() as p:
@@ -282,7 +289,6 @@ def fetch_page(url: str, auth_state: str | None = None) -> dict:
     except Exception as e:
         return {
             "url_requested": url,
-            "template_verified": TEMPLATE_VERIFIED,
             "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "api": [],
             "challenge": None,
