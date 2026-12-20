@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Load one public TinyGS station profile page and capture every api.tinygs.com response.
 
-Same headless-browser route and login state as tinygs_packet_detail.py. The
-result is one dict: the page's final URL, title and fetch time, the status of
+Same headless-browser route as tinygs_packet_detail.py, but anonymous unless
+--auth-state is passed (a public page should not need the login; whether it does
+is a pilot question). The result is one dict: the page's final URL, title and fetch time, the status of
 the document, every api.tinygs.com response (url, status, JSON body or error),
 and `challenge` when TinyGS looks like it is gating us (403/429/503, a
 `cf-mitigated` header, a "Just a moment" title), with Retry-After in seconds
@@ -11,6 +12,11 @@ when the server sent it.
 DEFAULT_URL_TEMPLATE is UNVERIFIED: nobody has loaded a station page with this
 collector yet. The first pilot run confirms or corrects it; every capture says
 `template_verified: false` until then.
+
+Privacy: sanitize_capture() keeps only station-scoped api responses, drops
+user/auth endpoints, redacts credential-like keys and rounds coordinates to 2
+decimals. fetch_page() returns the raw capture; every caller that stores one
+runs it through sanitize_capture() first.
 
 Usage:
     tinygs_station_profile.py NAME@USERID [--url-template URL] [--out FILE]
@@ -24,7 +30,7 @@ import json
 import re
 import sys
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 DEFAULT_URL_TEMPLATE = "https://app.tinygs.com/station/{name}@{user_id}"
 TEMPLATE_VERIFIED = False
@@ -32,6 +38,17 @@ USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
+# Path segments that mark user-scoped or credential endpoints; such responses are dropped.
+PRIVATE_SEGMENTS = {
+    "user", "users", "me", "auth", "login", "logout", "session", "sessions",
+    "token", "tokens", "account", "accounts", "credentials", "oauth",
+}  # fmt: skip
+SECRET_KEY = re.compile(
+    r"token|password|pass|email|mqtt|secret|session|auth|key", re.IGNORECASE
+)
+COORD_KEY = re.compile(r"lat|lon|lng|location|position|coord", re.IGNORECASE)
+REDACTED = "[redacted]"
+COORD_DECIMALS = 2
 CHALLENGE_STATUSES = (403, 429, 503)
 CHALLENGE_TITLE = re.compile(
     r"just a moment|attention required|verify you are human", re.I
@@ -52,6 +69,81 @@ def split_key(key: str) -> tuple[str, str]:
 def station_url(template: str, key: str) -> str:
     name, user_id = split_key(key)
     return template.format(name=quote(name, safe=""), user_id=quote(user_id, safe=""))
+
+
+def url_has_key(url: str, key: str) -> bool:
+    """True if `url` names station `key` (NAME@USERID), URL-encoded or not."""
+    return any(v in url for v in (key, quote(key, safe="@"), quote(key, safe="")))
+
+
+def _segments(url: str) -> list[str]:
+    return [s.lower() for s in urlsplit(url).path.split("/") if s]
+
+
+def station_scoped(url: str, key: str | None) -> bool:
+    """Keep a response only if it is about the station(s) asked for.
+
+    A user/auth/session path is never kept. For a station job (`key` given) the URL
+    must name the key or have a `station` path segment; for the list job (`key` None)
+    a `station` or `stations` segment is enough.
+    """
+    segs = _segments(url)
+    if "api.tinygs.com" not in url or PRIVATE_SEGMENTS & set(segs):
+        return False
+    if key is not None and url_has_key(url, key):
+        return True
+    wanted = {"station"} if key is not None else {"station", "stations"}
+    return bool(wanted & set(segs))
+
+
+def redact(value, rounding: bool = False):
+    """Copy of a JSON value with secret-looking keys blanked and coordinates rounded."""
+    if isinstance(value, dict):
+        return {
+            k: REDACTED
+            if SECRET_KEY.search(str(k))
+            else redact(v, rounding or bool(COORD_KEY.search(str(k))))
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact(v, rounding) for v in value]
+    if rounding and isinstance(value, float):
+        return round(value, COORD_DECIMALS)
+    return value
+
+
+def sanitize_capture(capture: dict, key: str | None) -> dict:
+    """The capture reduced to what may be stored (see module doc). `key` None = list page."""
+    kept = []
+    for a in capture.get("api") or []:
+        if not isinstance(a, dict) or not station_scoped(str(a.get("url", "")), key):
+            continue
+        entry = {
+            **a,
+            "url": urlsplit(a["url"])._replace(query="", fragment="").geturl(),
+        }
+        if "json" in entry:
+            entry["json"] = redact(entry["json"])
+        kept.append(entry)
+    return {
+        **capture,
+        "api": kept,
+        "api_dropped": len(capture.get("api") or []) - len(kept),
+    }
+
+
+def json_paths(value, prefix: str = "") -> list[str]:
+    """Sorted key paths of a JSON value, lists collapsed to `[]`, no values."""
+    paths = set()
+    if isinstance(value, dict):
+        for k, v in value.items():
+            paths |= set(json_paths(v, f"{prefix}.{k}" if prefix else str(k))) or {
+                f"{prefix}.{k}" if prefix else str(k)
+            }
+    elif isinstance(value, list):
+        for v in value:
+            paths |= set(json_paths(v, f"{prefix}[]")) or {f"{prefix}[]"}
+    return sorted(paths)
 
 
 def parse_retry_after(value: str | None, now: datetime | None = None) -> int | None:
@@ -183,7 +275,9 @@ def main() -> None:
     ap.add_argument("--out", default=None, help="output JSON (default: stdout)")
     ap.add_argument("--auth-state", default=None, help="Playwright storage_state JSON")
     args = ap.parse_args()
-    capture = fetch_page(station_url(args.url_template, args.key), args.auth_state)
+    capture = sanitize_capture(
+        fetch_page(station_url(args.url_template, args.key), args.auth_state), args.key
+    )
     text = json.dumps(capture, indent=1)
     if args.out:
         with open(args.out, "w") as f:

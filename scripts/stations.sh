@@ -10,8 +10,13 @@
 # $ROOT/electra/stations/ and are write-once. While the URL template is unverified
 # (tinygs_station_profile.TEMPLATE_VERIFIED) they go to stations/_pilot/ and count as not cached.
 #
-# Exit: tinygs_station_batch.py's exit code (1 stopped on a challenge or error, 4 refused inside
-# a back-off window, nothing loaded), 3 drive missing.
+# Pages load anonymously. The login (TINYGS_AUTH_STATE) is used only with TINYGS_STATIONS_USE_AUTH=1;
+# whether a station page needs it is a pilot question. The shared .challenge-backoff (also set by the
+# Electra scraper) blocks the run for 24 h. _pilot and _list captures stay on the volume (cloud.sh
+# never archives them); read a pilot's JSON key paths in the job log.
+#
+# Exit: tinygs_station_batch.py's exit code (1 stopped on a challenge, 5 stopped on another failure,
+# 4 refused inside a back-off window or past the daily cap, nothing loaded), 3 drive missing.
 { # whole script parsed before it runs
 set -euo pipefail
 JOB=stations
@@ -24,6 +29,11 @@ KEY=electra
 
 guard
 start_job_log stations
+
+if [[ -n "$(find "$ROOT/.challenge-backoff" -mmin -1440 2>/dev/null)" ]]; then
+  log "stations: .challenge-backoff is under 24 h old, not loading station pages"
+  exit 4
+fi
 
 log "=== stations start root=$ROOT"
 mkdir -p "$ROOT/$KEY/details" "$ROOT/$KEY/stations"
@@ -38,6 +48,7 @@ fi
 
 before="$(find "$ROOT/$KEY/stations" -type f -name '*.json' | wc -l | tr -d ' ')"
 rc=0
+[[ "${TINYGS_STATIONS_USE_AUTH:-}" == 1 ]] || AUTH_ARGS=()
 py tinygs_station_batch.py "${args[@]}" ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} || rc=$?
 after="$(find "$ROOT/$KEY/stations" -type f -name '*.json' | wc -l | tr -d ' ')"
 

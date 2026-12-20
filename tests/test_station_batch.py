@@ -6,17 +6,26 @@ import json
 import os
 import tempfile
 import unittest
-from unittest import mock
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 import helpers  # noqa: F401  (sets sys.path)
 import tinygs_station_batch as tsb
 import tinygs_station_profile as tsp
 
 T0 = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
-GOOD_API = [
-    {"url": "https://api.tinygs.com/v1/station/x", "status": 200, "json": {"ok": 1}}
-]
+
+
+def good_api(url):
+    """A station-scoped api response for the station a page URL names."""
+    key = url.rsplit("/", 1)[-1]
+    return [
+        {
+            "url": f"https://api.tinygs.com/v1/station/{key}",
+            "status": 200,
+            "json": {"ok": 1},
+        }
+    ]
 
 
 class Clock:
@@ -47,7 +56,7 @@ class FakeFetcher:
         return {
             "fetched_at": "2026-12-20T12:00:00Z",
             "document_status": 200,
-            "api": GOOD_API,
+            "api": good_api(url),
             "challenge": None,
         }
 
@@ -238,7 +247,7 @@ class Fetching(Base):
         self.go(f, seen_dirs=[seen], list_page="https://example.test/list")
         self.assertEqual(len(f.urls), 1)
 
-    def test_pilot_captures_do_not_count_as_cached(self):
+    def test_pilot_captures_count_as_loaded_but_not_as_profiles(self):
         self.write_details("p1", [station("a", 1), station("b", 2)])
         with mock.patch.object(tsp, "TEMPLATE_VERIFIED", False):
             f = FakeFetcher(self.clock)
@@ -248,8 +257,9 @@ class Fetching(Base):
                 sorted(os.listdir(f"{self.out}/_pilot")),
                 [tsb.cache_name("a@1"), tsb.cache_name("b@2")],
             )
-            self.go(f)  # still uncached, so fetched again
-            self.assertEqual(len(f.urls), 4)
+            self.go(f)  # pilot captures count as loaded: nothing is fetched again
+            self.assertEqual(len(f.urls), 2)
+            self.assertEqual(self.cached(), [])
 
     def test_lock_removal_tolerates_a_missing_lockfile(self):
         self.write_details("p1", [station("a", 1)])
@@ -316,6 +326,19 @@ class Stops(Base):
         )
         self.assertEqual((st["attempts"], st["failures"], st["fetched"]), (2, 1, 1))
 
+    def test_non_challenge_stop_exits_5_with_one_hour_backoff(self):
+        rc, _ = self.stopped({"error": "TimeoutError: x", "api": []})
+        self.assertEqual(rc, tsb.EXIT_FAILED)
+        st = tsb.load_state(self.state)
+        self.assertEqual(
+            st["backoff_until"], tsb._iso(self.clock.now() + timedelta(hours=1))
+        )
+        self.assertEqual(
+            st["consecutive_stops"], 0
+        )  # does not escalate the 24 h ladder
+        self.clock.t += timedelta(minutes=61)
+        self.assertEqual(self.go(FakeFetcher(self.clock), max_per_run=1), 0)
+
     def test_long_retry_after_wins_over_default(self):
         self.stopped({"challenge": {"reason": "http 429", "retry_after_s": 3 * 86400}})
         st = tsb.load_state(self.state)
@@ -344,19 +367,28 @@ class Stops(Base):
                 }
             ],
             [{"url": "https://cdn.example/x", "status": 200, "json": {}}],
+            # the SPA answers 200 for any route: a response that is not about this station
+            [{"url": "https://api.tinygs.com/v1/user/me", "status": 200, "json": {}}],
+            [
+                {
+                    "url": "https://api.tinygs.com/v1/station/other@9",
+                    "status": 200,
+                    "json": {},
+                }
+            ],
         ):
             self.setUp()
             self.write_details("p1", [station(f"s{i}", i) for i in range(5)])
             rc, f = self.stopped({**spa_200, "api": api}, n=1)
-            self.assertEqual((rc, len(f.urls), self.cached()), (1, 1, []), api)
+            self.assertEqual((rc, len(f.urls), self.cached()), (5, 1, []), api)
             self.assertTrue(os.path.exists(self.state))
             self.assertIsNotNone(tsb.load_state(self.state)["backoff_until"])
 
     def test_one_good_api_among_bad_is_usable(self):
         bad = {"url": "https://api.tinygs.com/v1/s", "status": 404, "json": {}}
-        f = FakeFetcher(
-            self.clock, {1: {"document_status": 200, "api": [bad, *GOOD_API]}}
-        )
+        f = FakeFetcher(self.clock)
+        url = tsp.station_url(tsp.DEFAULT_URL_TEMPLATE, "s0@0")
+        f.script = {1: {"document_status": 200, "api": [bad, *good_api(url)]}}
         self.assertEqual(self.go(f, max_per_run=1), 0)
         self.assertEqual(len(self.cached()), 1)
 
@@ -378,7 +410,7 @@ class Stops(Base):
             self.setUp()
             self.write_details("p1", [station(f"s{i}", i) for i in range(5)])
             rc, f = self.stopped(cap, n=1)
-            self.assertEqual((rc, len(f.urls)), (1, 1))
+            self.assertEqual((rc, len(f.urls)), (5, 1))
 
     def test_fetcher_exception_is_not_swallowed(self):
         def boom(url):
@@ -425,6 +457,123 @@ class Stops(Base):
         self.assertEqual(len(set(f.urls)), 5)
         st = tsb.load_state(self.state)
         self.assertEqual((st["attempts"], st["fetched"]), (5, 5))
+
+
+class Privacy(Base):
+    def capture(self, api):
+        return {
+            "fetched_at": "2026-12-20T12:00:00Z",
+            "document_status": 200,
+            "challenge": None,
+            "api": api,
+        }
+
+    def test_only_station_scoped_responses_are_stored_and_secrets_redacted(self):
+        self.write_details("p1", [station("a b", 1)])
+        mine = "https://api.tinygs.com/v1/station/a%20b@1?token=abc"
+        api = [
+            {"url": mine, "status": 200, "json": {
+                "radioChip": 3,
+                "owner": {"email": "x@y.z", "userToken": "t", "mqttPassword": "p"},
+                "location": [41.123456, -8.987654],
+                "nested": {"lat": 1.23456, "tags": ["k"]},
+                "freq": 436.703125,
+            }},
+            {"url": "https://api.tinygs.com/v1/user/me", "status": 200, "json": {"email": "e"}},
+            {"url": "https://api.tinygs.com/v1/auth/session", "status": 200, "json": {"t": 1}},
+            {"url": "https://api.tinygs.com/v1/stations", "status": 200, "json": {"all": 1}},
+            {"url": "https://api.tinygs.com/v1/user/station/a%20b@1", "status": 200, "json": {}},
+        ]  # fmt: skip
+        f = FakeFetcher(self.clock, {1: self.capture(api)})
+        with mock.patch.object(tsp, "TEMPLATE_VERIFIED", True):
+            self.assertEqual(self.go(f, max_per_run=1), 0)
+        with open(f"{self.out}/{tsb.cache_name('a b@1')}") as fh:
+            stored = json.load(fh)
+        self.assertEqual(len(stored["api"]), 1)
+        self.assertEqual(stored["api_dropped"], 4)
+        entry = stored["api"][0]
+        self.assertNotIn("token", entry["url"])
+        body = entry["json"]
+        self.assertEqual(
+            body["owner"],
+            {"email": "[redacted]", "userToken": "[redacted]", "mqttPassword": "[redacted]"},
+        )  # fmt: skip
+        self.assertEqual(body["location"], [41.12, -8.99])
+        self.assertEqual(body["nested"]["lat"], 1.23)
+        self.assertEqual(body["freq"], 436.703125)  # not a coordinate key
+        self.assertNotIn("abc", json.dumps(stored))
+        self.assertNotIn("x@y.z", json.dumps(stored))
+
+    def test_redact_reaches_into_lists(self):
+        out = tsp.redact({"users": [{"password": "p", "name": "n"}]})
+        self.assertEqual(out, {"users": [{"password": "[redacted]", "name": "n"}]})
+
+    def test_list_job_keeps_stations_paths_only(self):
+        api = [
+            {"url": "https://api.tinygs.com/v1/stations", "status": 200, "json": {"a": 1}},
+            {"url": "https://api.tinygs.com/v1/user/me", "status": 200, "json": {"a": 1}},
+        ]  # fmt: skip
+        f = FakeFetcher(self.clock, {1: self.capture(api)})
+        self.go(f, max_per_run=1, list_page="https://example.test/list")
+        (name,) = os.listdir(f"{self.out}/_list")
+        with open(f"{self.out}/_list/{name}") as fh:
+            self.assertEqual(len(json.load(fh)["api"]), 1)
+
+    def test_pilot_prints_key_paths_without_values(self):
+        self.write_details("p1", [station("a", 1)])
+        api = good_api(tsp.station_url(tsp.DEFAULT_URL_TEMPLATE, "a@1"))
+        api[0]["json"] = {
+            "antenna": {"gain": "SECRET-VALUE"},
+            "list": [{"x": 1}, {"y": 2}],
+        }
+        out = io.StringIO()
+        with (
+            mock.patch.object(tsp, "TEMPLATE_VERIFIED", False),
+            contextlib.redirect_stdout(out),
+        ):
+            self.go(FakeFetcher(self.clock, {1: self.capture(api)}), max_per_run=1)
+        text = out.getvalue()
+        self.assertIn("antenna.gain", text)
+        self.assertIn("list[].x", text)
+        self.assertIn("list[].y", text)
+        self.assertNotIn("SECRET-VALUE", text)
+
+    def test_json_paths(self):
+        self.assertEqual(
+            tsp.json_paths({"b": [{"c": 1}], "a": {}, "d": 2}), ["a", "b[].c", "d"]
+        )
+
+
+class Limits(Base):
+    def setUp(self):
+        super().setUp()
+        self.write_details("p1", [station(f"s{i}", i) for i in range(30)])
+
+    def test_daily_cap_counts_every_load_and_resets_at_utc_midnight(self):
+        f = FakeFetcher(self.clock)
+        self.go(f, max_per_run=15)
+        self.go(f, max_per_run=15)  # only 10 of the day's 25 left
+        self.assertEqual(len(f.urls), tsb.DAILY_CAP)
+        self.assertEqual(tsb.load_state(self.state)["day_loads"], tsb.DAILY_CAP)
+        self.assertEqual(self.go(f, max_per_run=5), tsb.EXIT_IN_BACKOFF)
+        self.assertEqual(len(f.urls), tsb.DAILY_CAP)
+        self.clock.t = datetime(2026, 12, 21, 0, 0, 1, tzinfo=timezone.utc)
+        self.assertEqual(self.go(f, max_per_run=5), 0)
+        self.assertEqual(len(f.urls), tsb.DAILY_CAP + 5)
+        self.assertEqual(tsb.load_state(self.state)["day_loads"], 5)
+
+    def test_failed_loads_count_toward_the_daily_cap(self):
+        f = FakeFetcher(self.clock, {1: {"error": "x", "api": []}})
+        self.go(f, max_per_run=3)
+        self.assertEqual(tsb.load_state(self.state)["day_loads"], 1)
+
+    def test_time_budget_stops_cleanly_before_the_next_load(self):
+        f = FakeFetcher(self.clock)
+        self.assertEqual(self.go(f, max_per_run=25, budget_s=600), 0)
+        # loads start at 60 s, 120 s, ... ; the 10th would start at 600 s
+        self.assertEqual(len(f.urls), 9)
+        self.assertFalse(os.path.exists(self.lock))
+        self.assertIsNone(tsb.load_state(self.state)["backoff_until"])
 
 
 class Detection(unittest.TestCase):

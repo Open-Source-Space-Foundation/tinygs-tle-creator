@@ -52,10 +52,12 @@ prepare_root() {
 }
 
 # Paths (relative to $ROOT) of the write-once files: raw snapshots, details and station profiles.
+# stations/_pilot and stations/_list hold captures nobody has read yet; they are never archived.
 archivable() {
   [[ -d "$ROOT" ]] || return 0
   (cd "$ROOT" && find . -mindepth 3 -type f \
-    \( -path './*/raw/*.json.gz' -o -path './*/details/*.json' -o -path './*/stations/*.json' \) | sed 's#^\./##' | LC_ALL=C sort)
+    \( -path './*/raw/*.json.gz' -o -path './*/details/*.json' -o -path './*/stations/*.json' \) \
+    ! -path './*/stations/_pilot/*' ! -path './*/stations/_list/*' | sed 's#^\./##' | LC_ALL=C sort)
 }
 
 push_with_retry() {
