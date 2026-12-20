@@ -52,7 +52,7 @@ prepare_root() {
 }
 
 # Paths (relative to $ROOT) of the write-once files: raw snapshots, details and station profiles.
-# stations/_pilot and stations/_list hold captures nobody has read yet; they are never archived.
+# stations/_pilot (12-20 pilot, unsanitized by today's rules) and stations/_list are never archived.
 archivable() {
   [[ -d "$ROOT" ]] || return 0
   (cd "$ROOT" && find . -mindepth 3 -type f \

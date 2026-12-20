@@ -7,15 +7,15 @@
 #
 # Queue source: Electra packet details on the data volume plus, when set, the
 # archive clone's copy (TINYGS_ARCHIVE_CLONE). Profiles land in
-# $ROOT/electra/stations/ and are write-once. While the URL template is unverified
-# (tinygs_station_profile.TEMPLATE_VERIFIED) they go to stations/_pilot/ and count as not cached.
+# $ROOT/electra/stations/ and are write-once, holding only the station endpoint's setup fields
+# (tinygs_station_profile.PROFILE_FIELDS).
 #
 # Pages load anonymously. The login (TINYGS_AUTH_STATE) is used only with TINYGS_STATIONS_USE_AUTH=1;
-# whether a station page needs it is a pilot question. The shared .challenge-backoff (also set by the
-# Electra scraper) blocks the run for 24 h. _pilot and _list captures stay on the volume (cloud.sh
-# never archives them); read a pilot's JSON key paths in the job log.
+# the 12-20 pilot showed station pages do not need it. The shared .challenge-backoff (also set by the
+# Electra scraper) blocks the run for 24 h. _list captures (and the 12-20 _pilot ones) stay on the
+# volume; cloud.sh never archives them.
 #
-# Exit: tinygs_station_batch.py's exit code (1 stopped on a challenge, 5 stopped on another failure,
+# Exit: tinygs_station_batch.py's exit code (1 stopped on a challenge, 5 stopped on another failure, 6 crashed,
 # 4 refused inside a back-off window or past the daily cap, nothing loaded), 3 drive missing.
 { # whole script parsed before it runs
 set -euo pipefail

@@ -88,9 +88,6 @@ class Base(unittest.TestCase):
         self.state, self.lock = f"{d}/state.json", f"{d}/.details_batch.lock"
         os.makedirs(self.details)
         self.clock = Clock()
-        patch = mock.patch.object(tsp, "TEMPLATE_VERIFIED", True)
-        patch.start()
-        self.addCleanup(patch.stop)
 
     def write_details(self, name, stations):
         with open(f"{self.details}/{name}.json", "w") as f:
@@ -246,20 +243,6 @@ class Fetching(Base):
         f = FakeFetcher(self.clock)
         self.go(f, seen_dirs=[seen], list_page="https://example.test/list")
         self.assertEqual(len(f.urls), 1)
-
-    def test_pilot_captures_count_as_loaded_but_not_as_profiles(self):
-        self.write_details("p1", [station("a", 1), station("b", 2)])
-        with mock.patch.object(tsp, "TEMPLATE_VERIFIED", False):
-            f = FakeFetcher(self.clock)
-            self.assertEqual(self.go(f), 0)
-            self.assertEqual(self.cached(), [])
-            self.assertEqual(
-                sorted(os.listdir(f"{self.out}/_pilot")),
-                [tsb.cache_name("a@1"), tsb.cache_name("b@2")],
-            )
-            self.go(f)  # pilot captures count as loaded: nothing is fetched again
-            self.assertEqual(len(f.urls), 2)
-            self.assertEqual(self.cached(), [])
 
     def test_lock_removal_tolerates_a_missing_lockfile(self):
         self.write_details("p1", [station("a", 1)])
@@ -420,6 +403,18 @@ class Stops(Base):
             self.go(boom)
         self.assertFalse(os.path.exists(self.lock))
 
+    def test_crash_exits_6_not_the_challenge_code(self):
+        argv = ["tinygs_station_batch.py", "--details-dir", self.details, "--out-dir", self.out,
+                "--state", self.state, "--lockfile", self.lock]  # fmt: skip
+        with (
+            mock.patch("sys.argv", argv),
+            mock.patch.object(tsb, "run", side_effect=KeyError("bug")),
+            self.assertRaises(SystemExit) as ex,
+        ):
+            tsb.main()
+        self.assertEqual(ex.exception.code, tsb.EXIT_CRASHED)
+        self.assertNotEqual(tsb.EXIT_CRASHED, tsb.EXIT_STOPPED)
+
     def test_refuses_to_start_inside_backoff_then_resumes_after(self):
         self.stopped(
             {"challenge": {"reason": "http 403", "retry_after_s": None}, "api": []}, n=1
@@ -468,41 +463,53 @@ class Privacy(Base):
             "api": api,
         }
 
-    def test_only_station_scoped_responses_are_stored_and_secrets_redacted(self):
+    def test_station_profile_keeps_only_setup_fields_of_the_station_endpoint(self):
         self.write_details("p1", [station("a b", 1)])
-        mine = "https://api.tinygs.com/v1/station/a%20b@1?token=abc"
+        mine = "https://api.tinygs.com/v3/station/a%20b@1?token=abc"
         api = [
             {"url": mine, "status": 200, "json": {
-                "radioChip": 3,
-                "owner": {"email": "x@y.z", "userToken": "t", "mqttPassword": "p"},
-                "location": [41.123456, -8.987654],
-                "nested": {"lat": 1.23456, "tags": ["k"]},
-                "freq": 436.703125,
+                "antenna": "5/8 vertical", "antennaBand": ["UHF"], "description": "LNA + SAW",
+                "version": 2403, "pictures": [{"src": "x"}, {"src": "y"}],
+                "location": [41.123456, -8.987654], "local_ip": "192.168.1.9",
+                "wifiRssi": -60, "userId": 1, "name": "a b", "modem_conf": "{}",
+                "owner": {"email": "x@y.z"},
             }},
-            {"url": "https://api.tinygs.com/v1/user/me", "status": 200, "json": {"email": "e"}},
-            {"url": "https://api.tinygs.com/v1/auth/session", "status": 200, "json": {"t": 1}},
-            {"url": "https://api.tinygs.com/v1/stations", "status": 200, "json": {"all": 1}},
-            {"url": "https://api.tinygs.com/v1/user/station/a%20b@1", "status": 200, "json": {}},
+            {"url": "https://api.tinygs.com/v3/station/a%20b@1/statistics", "status": 200, "json": [{"day": 1}]},
+            {"url": "https://api.tinygs.com/v3/userinfo?station=a%20b@1", "status": 200, "json": {"e": 1}},
+            {"url": "https://api.tinygs.com/v3/userStations/a%20b@1", "status": 200, "json": {}},
+            {"url": "https://api.tinygs.com/v3/profile/a%20b@1", "status": 200, "json": {}},
+            {"url": "https://api.tinygs.com/v3/station/mine", "status": 200, "json": {}},
+            {"url": "https://api.tinygs.com/v3/station/other@2", "status": 200, "json": {}},
+            {"url": "https://api.tinygs.com/v3/packets?station=a%20b@1", "status": 200, "json": []},
         ]  # fmt: skip
-        f = FakeFetcher(self.clock, {1: self.capture(api)})
-        with mock.patch.object(tsp, "TEMPLATE_VERIFIED", True):
-            self.assertEqual(self.go(f, max_per_run=1), 0)
+        cap = {
+            **self.capture(api),
+            "final_url": "https://app.tinygs.com/station/a%20b@1?ref=q#x",
+        }
+        self.assertEqual(self.go(FakeFetcher(self.clock, {1: cap}), max_per_run=1), 0)
         with open(f"{self.out}/{tsb.cache_name('a b@1')}") as fh:
             stored = json.load(fh)
-        self.assertEqual(len(stored["api"]), 1)
-        self.assertEqual(stored["api_dropped"], 4)
-        entry = stored["api"][0]
-        self.assertNotIn("token", entry["url"])
-        body = entry["json"]
+        self.assertEqual(stored["api_dropped"], 7)
+        (entry,) = stored["api"]
+        self.assertEqual(entry["url"], "https://api.tinygs.com/v3/station/a%20b@1")
         self.assertEqual(
-            body["owner"],
-            {"email": "[redacted]", "userToken": "[redacted]", "mqttPassword": "[redacted]"},
+            entry["json"],
+            {"antenna": "5/8 vertical", "antennaBand": ["UHF"], "description": "LNA + SAW",
+             "version": 2403, "pictures_count": 2},
         )  # fmt: skip
-        self.assertEqual(body["location"], [41.12, -8.99])
-        self.assertEqual(body["nested"]["lat"], 1.23)
-        self.assertEqual(body["freq"], 436.703125)  # not a coordinate key
-        self.assertNotIn("abc", json.dumps(stored))
-        self.assertNotIn("x@y.z", json.dumps(stored))
+        self.assertEqual(stored["final_url"], "https://app.tinygs.com/station/a%20b@1")
+        text = json.dumps(stored)
+        for leak in ("abc", "192.168", "41.1", "x@y.z", "ref=q"):
+            self.assertNotIn(leak, text)
+
+    def test_cancelled_read_without_body_is_kept_but_not_usable(self):
+        self.write_details("p1", [station("a", 1)])
+        url = "https://api.tinygs.com/v3/station/a@1"
+        cap = self.capture([{"url": url, "status": 200, "error": "body not complete"}])
+        self.assertEqual(
+            self.go(FakeFetcher(self.clock, {1: cap}), max_per_run=1), tsb.EXIT_FAILED
+        )
+        self.assertEqual(self.cached(), [])
 
     def test_redact_reaches_into_lists(self):
         out = tsp.redact({"users": [{"password": "p", "name": "n"}]})
@@ -518,30 +525,6 @@ class Privacy(Base):
         (name,) = os.listdir(f"{self.out}/_list")
         with open(f"{self.out}/_list/{name}") as fh:
             self.assertEqual(len(json.load(fh)["api"]), 1)
-
-    def test_pilot_prints_key_paths_without_values(self):
-        self.write_details("p1", [station("a", 1)])
-        api = good_api(tsp.station_url(tsp.DEFAULT_URL_TEMPLATE, "a@1"))
-        api[0]["json"] = {
-            "antenna": {"gain": "SECRET-VALUE"},
-            "list": [{"x": 1}, {"y": 2}],
-        }
-        out = io.StringIO()
-        with (
-            mock.patch.object(tsp, "TEMPLATE_VERIFIED", False),
-            contextlib.redirect_stdout(out),
-        ):
-            self.go(FakeFetcher(self.clock, {1: self.capture(api)}), max_per_run=1)
-        text = out.getvalue()
-        self.assertIn("antenna.gain", text)
-        self.assertIn("list[].x", text)
-        self.assertIn("list[].y", text)
-        self.assertNotIn("SECRET-VALUE", text)
-
-    def test_json_paths(self):
-        self.assertEqual(
-            tsp.json_paths({"b": [{"c": 1}], "a": {}, "d": 2}), ["a", "b[].c", "d"]
-        )
 
 
 class Limits(Base):

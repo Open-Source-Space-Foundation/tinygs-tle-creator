@@ -23,18 +23,15 @@ Politeness is enforced in code, not by convention:
     back-off. Any other stop (timeout, 404, no usable api) backs off 1 h only
     and exits 5, so callers can tell it from a challenge;
   * a capture counts as a profile only if some station-scoped api.tinygs.com
-    response has status 200, a JSON body and (station jobs) names NAME@USERID
-    in its URL (an SPA answers 200 for any route, so the document status
+    response has status 200 and a JSON body; for a station job that means the
+    /v<n>/station/NAME@USERID endpoint itself (an SPA answers 200 for any route, so the document status
     proves nothing); anything else stops the run uncached;
   * captures are sanitized before they are judged or written (see
-    tinygs_station_profile.sanitize_capture): station-scoped responses only,
-    secrets redacted, coordinates rounded. Pages load anonymously unless
+    tinygs_station_profile.sanitize_capture): for a station, only the
+    station endpoint's PROFILE_FIELDS; for the list page, station-scoped
+    responses with secrets redacted and coordinates rounded. Pages load anonymously unless
     --auth-state is passed;
-  * while profile.TEMPLATE_VERIFIED is False, captures go to OUT_DIR/_pilot/.
-    They count as already loaded (no reloading the same stations each run) but
-    are not verified profiles, and cloud.sh never archives _pilot or _list.
-    A pilot run prints each capture's sorted JSON key paths (no values) so a
-    person can read the shape from the job log;
+  * list captures go to OUT_DIR/_list/, which cloud.sh never archives;
   * the first fetch of a run waits one full --spacing-s, because the details
     collector may have loaded a page just before it released the lock;
   * --list-page URL loads one list page (e.g. a stations map) first, saves
@@ -48,7 +45,8 @@ Exit: 0 clean (or nothing to do, or lock held), 1 this run stopped on a
 challenge (callers stamp the shared challenge back-off on this only), 2 bad
 arguments, 4 refused to start inside a back-off window or past the daily cap
 (nothing was loaded, so callers must not treat it as a new stop), 5 this run
-stopped on a non-challenge failure (1 h back-off).
+stopped on a non-challenge failure (1 h back-off), 6 crashed (a bug; no
+back-off is stamped, so callers must not treat it as a challenge).
 
 Usage:
     tinygs_station_batch.py --details-dir DIR [--details-dir DIR ...]
@@ -67,14 +65,16 @@ import json
 import os
 import sys
 import time
+import traceback
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
 import tinygs_station_profile as profile
 
 EXIT_STOPPED = 1
 EXIT_IN_BACKOFF = 4
 EXIT_FAILED = 5
+EXIT_CRASHED = 6
 MIN_SPACING_S = 60
 MAX_PER_RUN_CAP = 25
 STALE_LOCK_S = 2400  # same as tinygs_details_batch.py
@@ -83,7 +83,6 @@ BACKOFF_CAP = timedelta(days=7)
 FAILURE_BACKOFF = timedelta(hours=1)
 DAILY_CAP = 25
 DEFAULT_BUDGET_S = 1500  # stop starting loads after 25 min; callers allow 30
-MAX_PATHS_PRINTED = 200
 LON_BIN_DEG = 60
 
 
@@ -173,15 +172,9 @@ def cache_name(key: str) -> str:
     return quote(key, safe="@") + ".json"
 
 
-def is_cached(
-    key: str, out_dir: str, seen_dirs: list[str], pilot: bool = False
-) -> bool:
-    """A verified profile exists; in pilot mode a _pilot capture counts as loaded too."""
-    subs = ("", "_pilot") if pilot else ("",)
+def is_cached(key: str, out_dir: str, seen_dirs: list[str]) -> bool:
     return any(
-        os.path.exists(os.path.join(d, sub, cache_name(key)))
-        for d in [out_dir, *seen_dirs]
-        for sub in subs
+        os.path.exists(os.path.join(d, cache_name(key))) for d in [out_dir, *seen_dirs]
     )
 
 
@@ -248,7 +241,6 @@ def has_usable_api(capture: dict, key: str | None) -> bool:
         and a.get("status") == 200
         and "json" in a
         and profile.station_scoped(str(a.get("url", "")), key)
-        and (key is None or profile.url_has_key(str(a["url"]), key))
         for a in capture.get("api") or []
     )
 
@@ -289,9 +281,8 @@ def list_captured(out_dir: str, seen_dirs: list[str]) -> bool:
     return any(
         fn.startswith("list-") and fn.endswith(".json")
         for d in [out_dir, *seen_dirs]
-        for sub in ("_list", "_pilot")
-        if os.path.isdir(os.path.join(d, sub))
-        for fn in os.listdir(os.path.join(d, sub))
+        if os.path.isdir(os.path.join(d, "_list"))
+        for fn in os.listdir(os.path.join(d, "_list"))
     )
 
 
@@ -333,13 +324,10 @@ def run(
         print("stations: batch already running, skipping")
         return 0
     fetched = 0
-    pilot = not profile.TEMPLATE_VERIFIED
     started = now()
     try:
         queue = [
-            k
-            for k in build_queue(details_dirs)
-            if not is_cached(k, out_dir, seen_dirs, pilot)
+            k for k in build_queue(details_dirs) if not is_cached(k, out_dir, seen_dirs)
         ]
         want_list = list_page and not list_captured(out_dir, seen_dirs)
         jobs = ([("list", list_page)] if want_list else []) + [
@@ -379,13 +367,12 @@ def run(
                     file=sys.stderr,
                 )
                 return EXIT_STOPPED if stop.challenge else EXIT_FAILED
-            sub = "_pilot" if pilot else ""
             if kind == "list":
                 path = os.path.join(
-                    out_dir, sub or "_list", f"list-{capture['fetched_at']}.json"
+                    out_dir, "_list", f"list-{capture['fetched_at']}.json"
                 )
             else:
-                path = os.path.join(out_dir, sub, cache_name(target))
+                path = os.path.join(out_dir, cache_name(target))
                 capture["station_key"] = target
             write_json_atomic(path, capture)
             state["fetched"] += 1
@@ -399,17 +386,6 @@ def run(
                 f"  {kind} {fetched}/{len(jobs)}: ok, kept {len(capture['api'])} "
                 f"api response(s), dropped {capture['api_dropped']}"
             )
-            if pilot:
-                paths = [
-                    f"{urlsplit(a['url']).path.replace(quote(target, safe='@'), '{key}')}"
-                    f" {p}"
-                    for a in capture["api"]
-                    for p in profile.json_paths(a.get("json")) or ["(no body keys)"]
-                ]
-                for p in paths[:MAX_PATHS_PRINTED]:
-                    print(f"    {p}")
-                if len(paths) > MAX_PATHS_PRINTED:
-                    print(f"    ... {len(paths) - MAX_PATHS_PRINTED} more paths")
     finally:
         with contextlib.suppress(FileNotFoundError):
             os.remove(lockfile)
@@ -467,8 +443,8 @@ def main() -> None:
     state = args.state or os.path.join(
         os.path.dirname(os.path.abspath(args.out_dir)), "stations_state.json"
     )
-    sys.exit(
-        run(
+    try:
+        rc = run(
             args.details_dir,
             args.out_dir,
             state,
@@ -481,7 +457,10 @@ def main() -> None:
             args.list_page,
             budget_s=args.budget_s,
         )
-    )
+    except Exception:
+        traceback.print_exc()
+        rc = EXIT_CRASHED
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
