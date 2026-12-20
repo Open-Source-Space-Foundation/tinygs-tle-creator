@@ -124,6 +124,12 @@ def redact(value, rounding: bool = False):
     return value
 
 
+def bare_url(url: str) -> str:
+    """`url` without query, fragment or ;params."""
+    parts = urlsplit(url)
+    return parts._replace(path=parts.path.split(";")[0], query="", fragment="").geturl()
+
+
 def sanitize_capture(capture: dict, key: str | None) -> dict:
     """The capture reduced to what may be stored (see module doc). `key` None = list page."""
     kept = []
@@ -132,7 +138,7 @@ def sanitize_capture(capture: dict, key: str | None) -> dict:
             continue
         entry = {
             **a,
-            "url": urlsplit(a["url"])._replace(query="", fragment="").geturl(),
+            "url": bare_url(a["url"]),
         }
         if "json" in entry:
             entry["json"] = (
@@ -145,9 +151,7 @@ def sanitize_capture(capture: dict, key: str | None) -> dict:
         "api_dropped": len(capture.get("api") or []) - len(kept),
     }
     if "final_url" in out:
-        out["final_url"] = (
-            urlsplit(out["final_url"])._replace(query="", fragment="").geturl()
-        )
+        out["final_url"] = bare_url(out["final_url"])
     return out
 
 

@@ -23,7 +23,7 @@ def good_api(url):
         {
             "url": f"https://api.tinygs.com/v1/station/{key}",
             "status": 200,
-            "json": {"ok": 1},
+            "json": {"antenna": "dipole"},
         }
     ]
 
@@ -484,7 +484,7 @@ class Privacy(Base):
         ]  # fmt: skip
         cap = {
             **self.capture(api),
-            "final_url": "https://app.tinygs.com/station/a%20b@1?ref=q#x",
+            "final_url": "https://app.tinygs.com/station/a%20b@1;jsessionid=s?ref=q#x",
         }
         self.assertEqual(self.go(FakeFetcher(self.clock, {1: cap}), max_per_run=1), 0)
         with open(f"{self.out}/{tsb.cache_name('a b@1')}") as fh:
@@ -499,7 +499,7 @@ class Privacy(Base):
         )  # fmt: skip
         self.assertEqual(stored["final_url"], "https://app.tinygs.com/station/a%20b@1")
         text = json.dumps(stored)
-        for leak in ("abc", "192.168", "41.1", "x@y.z", "ref=q"):
+        for leak in ("abc", "192.168", "41.1", "x@y.z", "ref=q", "jsessionid"):
             self.assertNotIn(leak, text)
 
     def test_cancelled_read_without_body_is_kept_but_not_usable(self):
@@ -510,6 +510,17 @@ class Privacy(Base):
             self.go(FakeFetcher(self.clock, {1: cap}), max_per_run=1), tsb.EXIT_FAILED
         )
         self.assertEqual(self.cached(), [])
+
+    def test_station_body_without_profile_fields_is_not_cached(self):
+        url = "https://api.tinygs.com/v3/station/a@1"
+        for body in (None, [], {"error": "not found"}, {"location": [1.0, 2.0]}):
+            with self.subTest(body=body):
+                self.write_details("p1", [station("a", 1)])
+                cap = self.capture([{"url": url, "status": 200, "json": body}])
+                rc = self.go(FakeFetcher(self.clock, {1: cap}), max_per_run=1)
+                self.assertEqual(rc, tsb.EXIT_FAILED)
+                self.assertEqual(self.cached(), [])
+                os.remove(self.state)
 
     def test_redact_reaches_into_lists(self):
         out = tsp.redact({"users": [{"password": "p", "name": "n"}]})

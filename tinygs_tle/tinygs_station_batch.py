@@ -235,11 +235,16 @@ def record_stop(state: dict, stop: Stop, now: datetime) -> None:
 
 
 def has_usable_api(capture: dict, key: str | None) -> bool:
-    """A 200 JSON api response about this station (`key`) or, for the list job, stations."""
+    """A 200 JSON api response about this station (`key`) or, for the list job, stations.
+
+    A station response must also hold at least one PROFILE_FIELDS value: a 200 with
+    null, [] or an error object would otherwise be cached as an empty profile forever.
+    """
     return any(
         isinstance(a, dict)
         and a.get("status") == 200
         and "json" in a
+        and (key is None or bool(a["json"]))
         and profile.station_scoped(str(a.get("url", "")), key)
         for a in capture.get("api") or []
     )
