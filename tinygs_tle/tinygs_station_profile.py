@@ -27,6 +27,7 @@ import argparse
 import asyncio
 import email.utils
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -196,6 +197,11 @@ def detect_challenge(
     return {"reason": reason, "retry_after_s": retry}
 
 
+BODY_TIMEOUT_S = 15
+# goto 60 s + network idle 30 s + 2 s + bodies 15 s + close 15 s, with margin
+CAPTURE_TIMEOUT_S = 150
+
+
 async def _capture(url: str, auth_state: str | None) -> dict:
     from playwright.async_api import async_playwright
 
@@ -204,11 +210,14 @@ async def _capture(url: str, auth_state: str | None) -> dict:
 
     async def read(resp):
         entry = {"url": resp.url, "status": resp.status}
+        api.append(entry)
         try:
             entry["json"] = await resp.json()
+        except asyncio.CancelledError:
+            entry["error"] = f"body not complete after {BODY_TIMEOUT_S} s"
+            raise
         except Exception as e:
             entry["error"] = str(e)
-        api.append(entry)
 
     def on_response(resp):
         if (
@@ -227,7 +236,9 @@ async def _capture(url: str, auth_state: str | None) -> dict:
         "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+        # TINYGS_CHROMIUM_PATH: a Chromium build when Playwright's own download is absent (tests).
+        exe = os.environ.get("TINYGS_CHROMIUM_PATH") or None
+        browser = await p.chromium.launch(headless=True, executable_path=exe)
         try:
             ctx = await browser.new_context(
                 storage_state=auth_state, user_agent=USER_AGENT
@@ -240,11 +251,20 @@ async def _capture(url: str, auth_state: str | None) -> dict:
             except Exception:
                 pass  # a page that never goes idle still yields what loaded
             await page.wait_for_timeout(2000)
-            await asyncio.gather(*tasks)
+            # A streaming or long-poll api response never finishes its body; one hung the
+            # 12-20 pilot until the step timed out. Keep what finished and cancel the rest.
+            if tasks:
+                _, pending = await asyncio.wait(tasks, timeout=BODY_TIMEOUT_S)
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
             result["final_url"] = page.url
             result["title"] = await page.title()
         finally:
-            await browser.close()
+            try:
+                await asyncio.wait_for(browser.close(), timeout=15)
+            except Exception:
+                pass
     result["document_status"] = doc["status"]
     result["api"] = api
     result["challenge"] = detect_challenge(
@@ -256,7 +276,9 @@ async def _capture(url: str, auth_state: str | None) -> dict:
 def fetch_page(url: str, auth_state: str | None = None) -> dict:
     """Load `url` and return the capture. Never raises: failures land in `error`."""
     try:
-        return asyncio.run(_capture(url, auth_state))
+        return asyncio.run(
+            asyncio.wait_for(_capture(url, auth_state), CAPTURE_TIMEOUT_S)
+        )
     except Exception as e:
         return {
             "url_requested": url,
