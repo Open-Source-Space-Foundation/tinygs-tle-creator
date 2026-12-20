@@ -289,18 +289,19 @@ def run(
         jobs = jobs[:max_per_run]
         print(f"stations: {len(queue)} uncached, running {len(jobs)}")
         pilot = not profile.TEMPLATE_VERIFIED
-        for i, (kind, target) in enumerate(jobs):
+        last_start = None  # full precision; the stored ISO stamp drops fractions of a second
+        for kind, target in jobs:
             wait = spacing_s
-            if i > 0 and state["last_fetch_at"]:
-                since = (now() - _parse_iso(state["last_fetch_at"])).total_seconds()
-                wait = spacing_s - since
+            if last_start is not None:
+                wait = spacing_s - (now() - last_start).total_seconds()
             if wait > 0:
                 sleep(wait)
+            last_start = now()
             url = (
                 target if kind == "list" else profile.station_url(url_template, target)
             )
             state["attempts"] += 1
-            state["last_fetch_at"] = _iso(now())
+            state["last_fetch_at"] = _iso(last_start)
             write_json_atomic(state_path, state)
             try:
                 capture = fetch(url)

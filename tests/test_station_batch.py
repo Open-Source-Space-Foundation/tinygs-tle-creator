@@ -193,6 +193,22 @@ class Fetching(Base):
         gaps = [(b - a).total_seconds() for a, b in zip(f.times, f.times[1:])]
         self.assertTrue(all(g >= 60 for g in gaps), gaps)
 
+    def test_spacing_holds_from_a_fractional_second(self):
+        self.clock.t = T0 + timedelta(seconds=0.9)
+        self.write_details("p1", [station(f"s{i}", i) for i in range(3)])
+        f = FakeFetcher(self.clock)
+        fetch = f.__call__
+
+        def slow(url):
+            out = fetch(url)
+            self.clock.t += timedelta(seconds=5.3)
+            return out
+
+        self.go(slow)
+        gaps = [(b - a).total_seconds() for a, b in zip(f.times, f.times[1:])]
+        self.assertEqual(len(gaps), 2)
+        self.assertTrue(all(g >= 60 for g in gaps), gaps)
+
     def test_first_fetch_of_a_run_waits_the_full_spacing(self):
         self.write_details("p1", [station("a", 1)])
         self.go(FakeFetcher(self.clock))
