@@ -33,6 +33,7 @@ import csv
 import datetime as dt
 import glob
 import gzip
+import itertools
 import json
 import os
 import re
@@ -88,6 +89,9 @@ BOOT_EVENTS = ("version.FrameworkVersion", "version.LibraryVersions", "startupMa
 KNOWN_BOOTS = [  # (first, last) receipt time of boot events already explained
     (dt.datetime(2026, 12, 25, 7, 39, 40, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC)),
 ]
+# Packet times of the known boot's counter restart (its first post-boot Radio packet is stamped 07:39:14Z)
+KNOWN_BOOTS_PKT = [(dt.datetime(2026, 12, 25, 7, 38, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC))]
+PKT_LAG_MAX = dt.timedelta(days=2)  # queued packets have arrived up to 7.5 h late; far more is a clock reset
 SC_BACKWARDS_S = 60  # a Beacon whose spacecraft time is this far behind the previous one's: the clock restarted
 # Alerting Beacons already explained, by TinyGS id: listed as known instead of under ALERT.
 KNOWN_ALERTS = {
@@ -178,7 +182,7 @@ def decode(raw, t=None):
 
     b = raw[4:] if raw[:4] == b"\0\0\0\0" else raw
     out = {"fc": b[3] if len(b) > 3 else None, "crc_ok": len(b) > 8 and crc16(b[:-2]) == int.from_bytes(b[-2:], "big"),
-           "kinds": [], "sc_time": None, "beacon": None}
+           "kinds": [], "sc_time": None, "beacon": None, "bytes_sent": None}
     sp, i = b[6:-2], 0
     while i + 6 <= len(sp):
         apid = int.from_bytes(sp[i:i + 2], "big") & 0x7FF
@@ -211,8 +215,23 @@ def decode(raw, t=None):
                 }
             else:
                 out["kinds"].append(f"tlm{pid}")
+                if pid == 8 and t and t >= H1_SWAP:
+                    out["bytes_sent"] = h1_bytes_sent(pay)
         i += 6 + n
     return out
+
+
+def h1_bytes_sent(pay):
+    """(packet time, lora.BytesSent) from an h1 Radio packet, or None. BytesSent counts from 0 at every boot."""
+    _, dic = fprime(H1_SWAP)
+    if not dic:
+        return None
+    try:
+        n = dic.telemetry(pay)[3]["ReferenceDeployment.lora.BytesSent"]
+        return int.from_bytes(pay[7:11], "big"), int(n)
+    except Exception as e:  # noqa: BLE001  (a different layout must not stop publish)
+        log("WARN h1 Radio decode failed:", e)
+        return None
 
 
 def h1_beacon(pay):
@@ -1100,6 +1119,8 @@ def write_status(state, frames):
         if "Beacon" in f["kinds"] and not f["beacon"]:
             ref = H1_DICT_REF if f["t"] >= H1_SWAP else DICT_REF
             alerts.append((f, [f"Beacon did not decode (dictionary missing or changed: {ref})"]))
+        if "tlm8" in f["kinds"] and f["t"] >= H1_SWAP and not f.get("bytes_sent"):
+            alerts.append((f, [f"Radio packet did not decode (dictionary missing or changed: {H1_DICT_REF})"]))
     # A reset sets the clock back for good; a late TinyGS copy of an older Beacon sits behind its neighbours on
     # both sides, so it is skipped and the clock is judged against the Beacon after it.
     timed, prev = [f for f in recent if f["beacon"] and f["sc_time"]], None
@@ -1111,6 +1132,23 @@ def write_status(state, frames):
             alerts.append((f, [(f"spacecraft time {f['sc_time'] - prev['sc_time']} s behind the Beacon received "
                                 f"{iso(prev['t'])}: possible reset")]))
         prev = f
+    # The radio's BytesSent restarts at 0 on every boot and rides in the Radio packet, which TinyGS lists even
+    # while it drops Beacon-first h1 frames. Electra's clock survives a reboot, so in packet-time order the
+    # counter only falls at a reset; receipt order would trip on late, queued packets.
+    # A packet stamped far from its receipt time means the clock itself restarted; it is left out of the order.
+    radio = []
+    for f in recent:
+        if not f.get("bytes_sent"):
+            continue
+        pkt = dt.datetime.fromtimestamp(f["bytes_sent"][0], UTC)
+        if not f["t"] - PKT_LAG_MAX <= pkt <= f["t"] + dt.timedelta(minutes=5):
+            alerts.append((f, [f"Radio packet stamped {iso(pkt)}, far from its receipt: clock reset?"]))
+            continue
+        radio.append((pkt, f["bytes_sent"][1], f))
+    radio.sort(key=lambda r: r[:2])
+    for (_, a, _), (pkt, b, f) in itertools.pairwise(radio):
+        if b < a and not any(lo <= pkt <= hi for lo, hi in KNOWN_BOOTS_PKT):
+            alerts.append((f, [f"radio BytesSent fell from {a} to {b} (packet {iso(pkt)}): possible reset"]))
     for f in frames:
         if f["t"] < max(t_now - dt.timedelta(days=2), V202_BOOT) or "event" not in f["kinds"]:
             continue
@@ -1136,7 +1174,8 @@ def write_status(state, frames):
     else:
         lines += [(f"ALERT: none in the last 48 h (BootCount > {BOOT_BASE_V202} since the v2.0.2 boot, "
                    f"{BOOT_BASE_H1} since the h1 swap, {BOOT_BASE} before; mode != {MODE_OK}; "
-                   f"an abnormal Voltage < {V_MIN} V; a Beacon that won't decode; spacecraft time going backwards; or "
+                   f"an abnormal Voltage < {V_MIN} V; a Beacon that won't decode; spacecraft time going backwards; "
+                   "radio BytesSent falling; or "
                    "startup events after the v2.0.2 boot)"), ""]
     if known:
         lines += ["Known, expected (not an alert):", ""]
