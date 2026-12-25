@@ -1,16 +1,18 @@
 """Frames after the h1 swap take their Beacon from the h1 dictionary; older frames keep the fixed offsets."""
 import datetime as dt
+import importlib
 import struct
 import unittest
 from unittest import mock
 
-import electra_ops as eo
 import helpers  # noqa: F401  (puts tinygs_tle on sys.path)
+
+eo = importlib.import_module("electra_ops")  # after helpers, so running this file alone works
 
 # Channel values of a real h1 Beacon from TinyGS (2026-12-23 15:25:36Z, BootCount 39, NORMAL, solar).
 H1_VALUES = {
     "ReferenceDeployment.startupManager.BootCount": 39,
-    "ReferenceDeployment.modeManager.CurrentMode": "NORMAL",
+    "ReferenceDeployment.modeManager.CurrentMode": 2,  # a U8 in the h1 dictionary
     "ReferenceDeployment.detumbleManager.AngularVelocityMagnitude": 0.0,
     "ReferenceDeployment.ina219SysManager.Voltage": 10.503999,
     "ReferenceDeployment.ina219SysManager.Power": 0.0,
@@ -42,6 +44,14 @@ BEFORE = eo.H1_SWAP - dt.timedelta(days=2)
 
 
 class H1Beacon(unittest.TestCase):
+    def test_unexpected_h1_layout_warns_instead_of_raising(self):
+        class Odd:
+            def telemetry(self, pay):
+                return 0, 1, "Beacon", {"ReferenceDeployment.startupManager.BootCount": 40}
+
+        with mock.patch.object(eo, "fprime", return_value=(None, Odd())):
+            self.assertIsNone(eo.decode(frame(1, 65), AFTER)["beacon"])
+
     def test_h1_frame_uses_h1_dictionary(self):
         with mock.patch.object(eo, "fprime", return_value=(None, FakeDict())) as fp:
             d = eo.decode(frame(1, 65), AFTER)

@@ -204,21 +204,21 @@ def h1_beacon(pay):
     try:
         full = dic.telemetry(pay)[3]
         v = {k.split(".", 1)[1]: x for k, x in full.items() if k.startswith("ReferenceDeployment.")}
-    except Exception as e:  # noqa: BLE001
+        mode = v["modeManager.CurrentMode"]
+        return {
+            "BootCount": v["startupManager.BootCount"],
+            "CurrentMode": {"SAFE_MODE": 1, "NORMAL": 2}.get(mode, mode),
+            "AngularVelocityMagnitude": round(v["detumbleManager.AngularVelocityMagnitude"], 5),
+            "Voltage": round(v["ina219SysManager.Voltage"], 3),
+            "SysPower": round(v["ina219SysManager.Power"], 4),
+            "SolPower": round(v["ina219SolManager.Power"], 4),
+            # the LoRa instance, as with the old Beacon; the Beacon also carries the UART one
+            "CurrentSequenceNumber": full["ComCcsdsLora.tcSecurityDeframer.CurrentSequenceNumber"],
+            "BytesReceived": v["lora.BytesReceived"],
+        }
+    except Exception as e:  # noqa: BLE001  (a different h1 layout must not stop publish)
         log("WARN h1 Beacon decode failed:", e)
         return None
-    mode = v["modeManager.CurrentMode"]
-    return {
-        "BootCount": v["startupManager.BootCount"],
-        "CurrentMode": {"SAFE_MODE": 1, "NORMAL": 2}.get(mode, mode),
-        "AngularVelocityMagnitude": round(v["detumbleManager.AngularVelocityMagnitude"], 5),
-        "Voltage": round(v["ina219SysManager.Voltage"], 3),
-        "SysPower": round(v["ina219SysManager.Power"], 4),
-        "SolPower": round(v["ina219SolManager.Power"], 4),
-        # the LoRa instance, as with the old Beacon; the Beacon also carries the UART one
-        "CurrentSequenceNumber": full["ComCcsdsLora.tcSecurityDeframer.CurrentSequenceNumber"],
-        "BytesReceived": v["lora.BytesReceived"],
-    }
 
 
 # --------------------------------------------------------------------------- data
@@ -242,10 +242,15 @@ def fprime(t=None):
             import importlib.util
 
             path = f"{ROOT}/electra_dict.json" if era == "old" else f"{ROOT}/electra_dict_h1.json"
-            if not os.path.exists(path):
+            # ROOT persists on the runner: the h1 dictionary is re-read each process so fixes on main land
+            if era == "h1" or not os.path.exists(path):
                 git("fetch", "-q", "origin", ref.split(":")[0].split("/", 1)[1], check=False)
-                with open(path, "w") as f:
-                    f.write(git("show", ref))
+                text = git("show", ref)
+                if not text.strip():
+                    raise RuntimeError(f"git show {ref} is empty")
+                with open(path + ".tmp", "w") as f:
+                    f.write(text)
+                os.replace(path + ".tmp", path)
             if "mod" not in _DEC:
                 if f"{OPS}/tools" not in sys.path:  # tinygs_pass imports its sibling flight_dict
                     sys.path.insert(0, f"{OPS}/tools")
@@ -1087,7 +1092,7 @@ def write_status(state, frames):
                   + f". Two in a row, or one without both neighbours within {SWITCH_WINDOW_S} s, still alert.", ""]
     # Beacons are a minority of h1 frames, so liveness comes from the newest frame of any kind
     newest = max(frames, key=lambda f: f["t"], default=None)
-    heard = (f"{iso(newest['t'])} ({'+'.join(newest['kinds']) or '?'}, {newest['n_stations']} station(s))"
+    heard = (f"{iso(newest['t'])} ({'+'.join(newest['kinds']) or '?'}, {newest['n_stations'] or '?'} station(s))"
              if newest else "none held")
     lines += [
         "# TinyGS scraper status (PROVES Electra, NORAD 69795)",
