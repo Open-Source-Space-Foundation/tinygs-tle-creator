@@ -1,0 +1,74 @@
+"""Frames after the h1 swap take their Beacon from the h1 dictionary; older frames keep the fixed offsets."""
+import datetime as dt
+import struct
+import unittest
+from unittest import mock
+
+import electra_ops as eo
+import helpers  # noqa: F401  (puts tinygs_tle on sys.path)
+
+# Channel values of a real h1 Beacon from TinyGS (2026-12-23 15:25:36Z, BootCount 39, NORMAL, solar).
+H1_VALUES = {
+    "ReferenceDeployment.startupManager.BootCount": 39,
+    "ReferenceDeployment.modeManager.CurrentMode": "NORMAL",
+    "ReferenceDeployment.detumbleManager.AngularVelocityMagnitude": 0.0,
+    "ReferenceDeployment.ina219SysManager.Voltage": 10.503999,
+    "ReferenceDeployment.ina219SysManager.Power": 0.0,
+    "ReferenceDeployment.ina219SolManager.Power": 0.7808,
+    "ReferenceDeployment.powerMonitor.TotalPowerConsumption": 69833.97,
+    "ReferenceDeployment.powerMonitor.TotalPowerGenerated": 42905.83,
+    "ComCcsdsLora.tcSecurityDeframer.CurrentSequenceNumber": 47403,
+    "ComCcsdsUart.tcSecurityDeframer.CurrentSequenceNumber": 47210,
+    "ReferenceDeployment.lora.BytesReceived": 2415,
+}
+
+
+def frame(pid, ch_len, secs=1798039147):
+    """Minimal TM frame with one apid-4 packet: descriptor 4, packet id, F Prime time, ch_len channel bytes."""
+    pay = struct.pack(">HH", 4, pid) + struct.pack(">HBII", 3, 0, secs, 0) + bytes(ch_len)
+    sp = struct.pack(">HHH", 0x0004, 0xC000, len(pay) - 1) + pay
+    body = struct.pack(">HBB", 0x0032, 1, 1) + b"\0\0" + sp
+    body += eo.crc16(body).to_bytes(2, "big")
+    return b"\0\0\0\0" + body
+
+
+class FakeDict:
+    def telemetry(self, pay):
+        return struct.unpack_from(">I", pay, 7)[0], 1, "Beacon", H1_VALUES
+
+
+AFTER = eo.H1_SWAP + dt.timedelta(days=2)
+BEFORE = eo.H1_SWAP - dt.timedelta(days=2)
+
+
+class H1Beacon(unittest.TestCase):
+    def test_h1_frame_uses_h1_dictionary(self):
+        with mock.patch.object(eo, "fprime", return_value=(None, FakeDict())) as fp:
+            d = eo.decode(frame(1, 65), AFTER)
+        fp.assert_called_with(eo.H1_SWAP)
+        self.assertEqual(d["kinds"], ["Beacon"])
+        self.assertEqual(d["sc_time"], 1798039147)
+        self.assertEqual(d["beacon"], {"BootCount": 39, "CurrentMode": 2, "AngularVelocityMagnitude": 0.0,
+                                       "Voltage": 10.504, "SysPower": 0.0, "SolPower": 0.7808,
+                                       "CurrentSequenceNumber": 47403, "BytesReceived": 2415})
+
+    def test_h1_frame_without_dictionary_is_tagged_but_undecoded(self):
+        with mock.patch.object(eo, "fprime", return_value=(None, None)):
+            d = eo.decode(frame(1, 65), AFTER)
+        self.assertEqual((d["kinds"], d["beacon"]), (["Beacon"], None))
+
+    def test_old_frame_keeps_fixed_offsets(self):
+        with mock.patch.object(eo, "fprime", side_effect=AssertionError("old Beacons need no dictionary")):
+            d = eo.decode(frame(1, 81), BEFORE)
+        self.assertEqual(d["beacon"]["BootCount"], 0)
+        self.assertIn("AngularVelocity", d["beacon"])
+
+    def test_old_short_beacon_is_not_a_beacon(self):
+        self.assertEqual(eo.decode(frame(1, 65), BEFORE)["kinds"], ["tlm1"])
+
+    def test_boot_base_moves_with_the_swap(self):
+        self.assertEqual((eo.boot_base(BEFORE), eo.boot_base(AFTER)), (38, 39))
+
+
+if __name__ == "__main__":
+    unittest.main()

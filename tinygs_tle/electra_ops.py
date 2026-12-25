@@ -70,6 +70,12 @@ HEARTBEAT_H = 6
 
 # Alert thresholds from the handoff
 BOOT_BASE, MODE_OK, V_MIN = 38, 2, 9.5
+# Electra was cold-reset into the h1 image (v2.0.1-david; v2.0.2 shares its dictionary) at 2026-12-21 16:07:27Z.
+# Frames received after that decode with the h1 dictionary: its Beacon is a different layout (65 channel bytes,
+# AngularVelocityMagnitude, tcSecurityDeframer seq), so the fixed offsets below only apply to older frames.
+# That reset was boot 39, so the BootCount alert base moves with it.
+H1_SWAP = dt.datetime(2026, 12, 21, 16, 7, 27, tzinfo=UTC)
+BOOT_BASE_H1 = 39
 V_BATT_MIN = 7.4  # 2S Li-ion, about 3.7 V per cell
 V_BATT_BAND_MAX = 8.5  # battery-connected readings sit at 8.3-8.42 V
 # The sys INA219 averages 16 conversions (badc 12, ~8.5 ms), so a reading that spans the battery switching
@@ -140,10 +146,15 @@ def crc16(d):
     return crc
 
 
-def decode(raw):
-    """CCSDS TM frame -> {fc, crc_ok, kinds, sc_time, beacon}. Beacon offsets follow
-    proves_parse.py, except CurrentSequenceNumber, which is at channel bytes 65-69
-    (TinyGS's web decoder calls it `reserved`; log.csv's SeqNumLora is the wrong offset)."""
+def boot_base(t):
+    return BOOT_BASE_H1 if t and t >= H1_SWAP else BOOT_BASE
+
+
+def decode(raw, t=None):
+    """CCSDS TM frame -> {fc, crc_ok, kinds, sc_time, beacon}. t is the TinyGS receipt time: frames from
+    H1_SWAP on take their Beacon from the h1 dictionary. Older Beacon offsets follow proves_parse.py, except
+    CurrentSequenceNumber, which is at channel bytes 65-69 (TinyGS's web decoder calls it `reserved`;
+    log.csv's SeqNumLora is the wrong offset)."""
     import struct
 
     b = raw[4:] if raw[:4] == b"\0\0\0\0" else raw
@@ -162,7 +173,11 @@ def decode(raw):
             pid = int.from_bytes(pay[2:4], "big")
             secs = int.from_bytes(pay[7:11], "big")
             ch = pay[15:]
-            if pid == 1 and len(ch) >= 81:
+            if pid == 1 and t and t >= H1_SWAP:
+                out["kinds"].append("Beacon")
+                out["sc_time"] = secs
+                out["beacon"] = h1_beacon(pay)
+            elif pid == 1 and len(ch) >= 81:
                 out["kinds"].append("Beacon")
                 out["sc_time"] = secs
                 out["beacon"] = {
@@ -181,41 +196,74 @@ def decode(raw):
     return out
 
 
+def h1_beacon(pay):
+    """h1 Beacon payload -> the same keys the old offsets give, or None without the h1 dictionary."""
+    _, dic = fprime(H1_SWAP)
+    if not dic:
+        return None
+    try:
+        full = dic.telemetry(pay)[3]
+        v = {k.split(".", 1)[1]: x for k, x in full.items() if k.startswith("ReferenceDeployment.")}
+    except Exception as e:  # noqa: BLE001
+        log("WARN h1 Beacon decode failed:", e)
+        return None
+    mode = v["modeManager.CurrentMode"]
+    return {
+        "BootCount": v["startupManager.BootCount"],
+        "CurrentMode": {"SAFE_MODE": 1, "NORMAL": 2}.get(mode, mode),
+        "AngularVelocityMagnitude": round(v["detumbleManager.AngularVelocityMagnitude"], 5),
+        "Voltage": round(v["ina219SysManager.Voltage"], 3),
+        "SysPower": round(v["ina219SysManager.Power"], 4),
+        "SolPower": round(v["ina219SolManager.Power"], 4),
+        # the LoRa instance, as with the old Beacon; the Beacon also carries the UART one
+        "CurrentSequenceNumber": full["ComCcsdsLora.tcSecurityDeframer.CurrentSequenceNumber"],
+        "BytesReceived": v["lora.BytesReceived"],
+    }
+
+
 # --------------------------------------------------------------------------- data
-# Electra's F Prime dictionary (flight software 5f58e2a) lives on proves-electra-ops `portable-gds`;
-# the decoder is proves-electra-ops tools/tinygs_pass.py. Both are optional: without them event
-# frames are only tagged "event".
+# Electra's F Prime dictionaries live in proves-electra-ops: flight software 5f58e2a on `portable-gds`
+# for frames before H1_SWAP, the h1 image's on main after it. The decoder is proves-electra-ops
+# tools/tinygs_pass.py. All are optional: without them event frames are only tagged "event" (and h1
+# Beacons stay undecoded, with a WARN).
 DICT_REF = os.environ.get("ELECTRA_DICT_REF", "origin/portable-gds:gds/dict/ReferenceDeploymentTopologyDictionary.json")
+H1_DICT_REF = os.environ.get("ELECTRA_H1_DICT_REF",
+                             "origin/main:ops/dictionaries/h1/ReferenceDeploymentTopologyDictionary.json")
 _DEC = {}
 
 
-def fprime():
-    if "dic" not in _DEC:
-        _DEC["dic"] = None
+def fprime(t=None):
+    """(tinygs_pass module, Dictionary) for a frame received at t."""
+    era = "h1" if t and t >= H1_SWAP else "old"
+    if era not in _DEC:
+        _DEC[era] = None
+        ref = H1_DICT_REF if era == "h1" else DICT_REF
         try:
             import importlib.util
 
-            path = f"{ROOT}/electra_dict.json"
+            path = f"{ROOT}/electra_dict.json" if era == "old" else f"{ROOT}/electra_dict_h1.json"
             if not os.path.exists(path):
-                git("fetch", "-q", "origin", DICT_REF.split(":")[0].split("/", 1)[1], check=False)
+                git("fetch", "-q", "origin", ref.split(":")[0].split("/", 1)[1], check=False)
                 with open(path, "w") as f:
-                    f.write(git("show", DICT_REF))
-            if f"{OPS}/tools" not in sys.path:  # tinygs_pass imports its sibling flight_dict
-                sys.path.insert(0, f"{OPS}/tools")
-            spec = importlib.util.spec_from_file_location("tinygs_pass", f"{OPS}/tools/tinygs_pass.py")
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            _DEC["mod"], _DEC["dic"] = mod, mod.Dictionary(path)
+                    f.write(git("show", ref))
+            if "mod" not in _DEC:
+                if f"{OPS}/tools" not in sys.path:  # tinygs_pass imports its sibling flight_dict
+                    sys.path.insert(0, f"{OPS}/tools")
+                spec = importlib.util.spec_from_file_location("tinygs_pass", f"{OPS}/tools/tinygs_pass.py")
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _DEC["mod"] = mod
+            _DEC[era] = _DEC["mod"].Dictionary(path)
         except Exception as e:  # noqa: BLE001
-            log("WARN no F Prime dictionary; events stay undecoded:", e)
-    return _DEC.get("mod"), _DEC["dic"]
+            log(f"WARN no {era} F Prime dictionary ({ref}); its frames stay undecoded:", e)
+    return _DEC.get("mod"), _DEC[era]
 
 
-def telemetry(raw_b64):
+def telemetry(raw_b64, t=None):
     """[(packet name, {channel short name: value})] for every non-Beacon telemetry packet in a frame."""
     import base64
 
-    mod, dic = fprime()
+    mod, dic = fprime(t)
     if not dic:
         return []
     out = []
@@ -241,11 +289,11 @@ def telemetry(raw_b64):
     return out
 
 
-def contents(raw_b64):
+def contents(raw_b64, t=None):
     """'EVT fileUplink.FileReceived(...) | Beacon | ...' for one frame, or '' without a dictionary."""
     import base64
 
-    mod, dic = fprime()
+    mod, dic = fprime(t)
     if not dic:
         return ""
     try:
@@ -254,7 +302,7 @@ def contents(raw_b64):
         return f"decode error: {e}"
     # decode_frame keys TLM channels by short name, so a channel present in two component instances
     # collapses to the last one; re-render TLM items with full paths from telemetry()
-    tlm = iter(telemetry(raw_b64))
+    tlm = iter(telemetry(raw_b64, t))
     for j, it in enumerate(items):
         if it.startswith("TLM "):
             name, ch, _ = next(tlm, (None, None, None))
@@ -294,9 +342,9 @@ def load_frames():
         for p in pk:
             if p.get("id") in frames or "raw" not in p:
                 continue
-            d = decode(base64.b64decode(p["raw"]))
-            d.update(id=p["id"], t=dt.datetime.fromtimestamp(p["serverTime"] / 1000, UTC), raw=p["raw"],
-                     n_stations=p.get("stationNumber"))
+            t = dt.datetime.fromtimestamp(p["serverTime"] / 1000, UTC)
+            d = decode(base64.b64decode(p["raw"]), t)
+            d.update(id=p["id"], t=t, raw=p["raw"], n_stations=p.get("stationNumber"))
             frames[p["id"]] = d
     return sorted(frames.values(), key=lambda x: x["t"]), coverage
 
@@ -662,7 +710,7 @@ def evaluate(e, frames, t_now, final):
         for f in frames:
             if not (start <= f["t"] <= end and "event" in f["kinds"]):
                 continue
-            for item in contents(f["raw"]).split(" | "):
+            for item in contents(f["raw"], f["t"]).split(" | "):
                 m = re.match(r"EVT ([\w.]+)\((.*)\)$", item)
                 if not m or not m.group(1).endswith(want):
                     continue
@@ -687,7 +735,7 @@ def evaluate(e, frames, t_now, final):
         hits = [{"t": iso(f["t"]), "stations": _stations(f), "tinygs_id": f["id"], "channels": ch,
                  "sc_time": iso(dt.datetime.fromtimestamp(secs, UTC)) if secs else None}
                 for f in frames if start <= f["t"] <= end and any(k.startswith("tlm") for k in f["kinds"])
-                for name, ch, secs in telemetry(f["raw"]) if name == want]
+                for name, ch, secs in telemetry(f["raw"], f["t"]) if name == want]
         out.update(packet=want, count=len(hits), samples=hits)
         return {**out, "verdict": "met" if hits else ("no_data" if closed else "pending")}
     if op is None:
@@ -868,12 +916,12 @@ def write_pass(folder, frames, coverage, start, end, expect, final, meta, la_pas
             "sc_clock_gap_hist_s": _hist([g["gap_s"] for g in sc_gaps(frames, start, end)]),
         },
         "events": [{"t": iso(f["t"]), "stations": _stations(f), "tinygs_id": f["id"],
-                    "items": [x[4:] for x in contents(f["raw"]).split(" | ") if x.startswith("EVT ")]}
+                    "items": [x[4:] for x in contents(f["raw"], f["t"]).split(" | ") if x.startswith("EVT ")]}
                    for f in win if "event" in f["kinds"]],
         "telemetry": [{"t": iso(f["t"]), "stations": _stations(f), "tinygs_id": f["id"], "packet": name,
                        "sc_time": iso(dt.datetime.fromtimestamp(secs, UTC)) if secs else None, "channels": ch}
                       for f in win if any(k.startswith("tlm") for k in f["kinds"])
-                      for name, ch, secs in telemetry(f["raw"])],
+                      for name, ch, secs in telemetry(f["raw"], f["t"])],
         "feed_coverage_gaps_utc": coverage_gaps(coverage, start, min(end, t_now)),
         "verdicts": verdicts,
         "notes": [
@@ -898,7 +946,7 @@ def write_pass(folder, frames, coverage, start, end, expect, final, meta, la_pas
         w.writerow(["server_utc", "tinygs_id", "stations", "crc_ok", "kind", "contents", "raw_b64"])
         for fr in win:
             w.writerow([iso(fr["t"]), fr["id"], fr["n_stations"], fr["crc_ok"], "+".join(fr["kinds"]),
-                        contents(fr["raw"]), fr["raw"]])
+                        contents(fr["raw"], fr["t"]), fr["raw"]])
     vs = verdict_summary(verdicts)
     seq = summary["fields"]["CurrentSequenceNumber"]
     lines = [
@@ -998,8 +1046,8 @@ def write_status(state, frames):
             continue
         b = f["beacon"]
         why = []
-        if b["BootCount"] > BOOT_BASE:
-            why.append(f"BootCount {b['BootCount']} > {BOOT_BASE}")
+        if b["BootCount"] > boot_base(f["t"]):
+            why.append(f"BootCount {b['BootCount']} > {boot_base(f['t'])}")
         if b["CurrentMode"] != MODE_OK:
             why.append(f"mode {b['CurrentMode']} != {MODE_OK}")
         if b["Voltage"] < V_MIN:
@@ -1023,7 +1071,8 @@ def write_status(state, frames):
         lines += [f"- {iso(f['t'])} ({_fmt_st(f)}): {'; '.join(w)} (TinyGS {f['id']})" for f, w in alerts[-15:]]
         lines += [f"- {len(alerts)} alerting Beacon(s) in the last 48 h", ""]
     else:
-        lines += ["ALERT: none in the last 48 h (BootCount > 38, mode != 2, or an abnormal Voltage < 9.5 V)", ""]
+        lines += [(f"ALERT: none in the last 48 h (BootCount > {BOOT_BASE_H1} since the h1 swap, {BOOT_BASE} "
+                   f"before; mode != {MODE_OK}; or an abnormal Voltage < {V_MIN} V)"), ""]
     if vnotes:
         lines += [f"Voltage note (not an alert): {len(vnotes)} Beacon(s) in the last 48 h read "
                   f"{min(f['beacon']['Voltage'] for f in vnotes)}..{max(f['beacon']['Voltage'] for f in vnotes)} V "
@@ -1036,10 +1085,15 @@ def write_status(state, frames):
                   "a solar and a battery Beacon, as the battery switched in or out mid-reading: "
                   + ", ".join(f"{iso(f['t'])} {f['beacon']['Voltage']} V" for f in switches[-5:])
                   + f". Two in a row, or one without both neighbours within {SWITCH_WINDOW_S} s, still alert.", ""]
+    # Beacons are a minority of h1 frames, so liveness comes from the newest frame of any kind
+    newest = max(frames, key=lambda f: f["t"], default=None)
+    heard = (f"{iso(newest['t'])} ({'+'.join(newest['kinds']) or '?'}, {newest['n_stations']} station(s))"
+             if newest else "none held")
     lines += [
         "# TinyGS scraper status (PROVES Electra, NORAD 69795)",
         "",
         f"- **Last successful scrape:** {state.get('last_ok_scrape')}",
+        f"- **Newest Electra frame of any kind:** {heard}",
         f"- **Cadence:** baseline every {BASE_CADENCE_MIN} min; extra scrapes at LOS+15 min and one orbit later for "
         f"every LA pass; every {UPLINK_CADENCE_MIN} min inside armed uplink windows; `ops/uplinks/` on "
         f"`{UPLINK_BRANCH}` polled every {POLL_MIN} min. Up to {DETAILS_PER_RUN} per-station detail fetches per "
