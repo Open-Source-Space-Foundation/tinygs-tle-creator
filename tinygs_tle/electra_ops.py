@@ -76,17 +76,19 @@ BOOT_BASE, MODE_OK, V_MIN = 38, 2, 9.5
 # That reset was boot 39, so the BootCount alert base moves with it.
 H1_SWAP = dt.datetime(2026, 12, 21, 16, 7, 27, tzinfo=UTC)
 BOOT_BASE_H1 = 39
-# v2.0.2 (same dictionary as h1) went on trial with a boot at 2026-12-25 07:38:44Z (Electra clock). Its boot counter
-# write failed (BootCountUpdateFailure), so it reads BootCount 1, and v2.0.1 may have lost /boot_count.bin too: a
-# reset can read 1 again. BootCount > 1 still alerts, but the reset signal that doesn't depend on the counter is the
-# boot-time events (BOOT_EVENTS), which alert outside KNOWN_BOOTS.
-V202_BOOT = dt.datetime(2026, 12, 25, 7, 38, 44, tzinfo=UTC)
+# v2.0.2 (same dictionary as h1) went on trial with a boot at 2026-12-25 07:38:44Z by Electra's clock. Every cut below
+# is TinyGS receipt time: the last pre-boot frame was received 07:38:46Z, the first post-boot one 07:39:44Z.
+# Its boot counter write failed (BootCountUpdateFailure), so it reads BootCount 1, and v2.0.1 may have lost
+# /boot_count.bin too: a reset can read 1 again. BootCount > 1 still alerts, but the signals that don't depend on the
+# counter are the startup-only events (BOOT_EVENTS) and the spacecraft clock going backwards. ProjectVersion and
+# SetNextBoot are left out: they also answer the VERSION and CONFIGURE_NEXT_BOOT commands.
+V202_BOOT = dt.datetime(2026, 12, 25, 7, 39, 40, tzinfo=UTC)
 BOOT_BASE_V202 = 1
-BOOT_EVENTS = ("version.ProjectVersion", "version.FrameworkVersion", "updater.SetNextBoot",
-               "startupManager.BootCountUpdateFailure")
+BOOT_EVENTS = ("version.FrameworkVersion", "version.LibraryVersions", "startupManager.BootCountUpdateFailure")
 KNOWN_BOOTS = [  # (first, last) receipt time of boot events already explained
-    (dt.datetime(2026, 12, 25, 7, 38, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC)),
+    (dt.datetime(2026, 12, 25, 7, 39, 40, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC)),
 ]
+SC_BACKWARDS_S = 60  # a Beacon whose spacecraft time is this far behind the previous one's: the clock restarted
 # Alerting Beacons already explained, by TinyGS id: listed as known instead of under ALERT.
 KNOWN_ALERTS = {
     "01a2ac24-9405-76aa-8d97-bc1b18f74df1": "v2.0.2 trial boot 2026-12-25 07:38:44Z, channels not yet sampled",
@@ -222,16 +224,17 @@ def h1_beacon(pay):
         full = dic.telemetry(pay)[3]
         v = {k.split(".", 1)[1]: x for k, x in full.items() if k.startswith("ReferenceDeployment.")}
         mode = v["modeManager.CurrentMode"]
-        return {
+        rnd = lambda x, n: round(x, n) if isinstance(x, (int, float)) else None
+        return {  # [] for the alert inputs, .get for the rest, so a renamed side channel can't drop the Beacon
             "BootCount": v["startupManager.BootCount"],
             "CurrentMode": {"SAFE_MODE": 1, "NORMAL": 2}.get(mode, mode),
-            "AngularVelocityMagnitude": round(v["detumbleManager.AngularVelocityMagnitude"], 5),
+            "AngularVelocityMagnitude": rnd(v.get("detumbleManager.AngularVelocityMagnitude"), 5),
             "Voltage": round(v["ina219SysManager.Voltage"], 3),
             "SysPower": round(v["ina219SysManager.Power"], 4),
-            "SolPower": round(v["ina219SolManager.Power"], 4),
+            "SolPower": rnd(v.get("ina219SolManager.Power"), 4),
             # the LoRa instance, as with the old Beacon; the Beacon also carries the UART one
             "CurrentSequenceNumber": full["ComCcsdsLora.tcSecurityDeframer.CurrentSequenceNumber"],
-            "BytesReceived": v["lora.BytesReceived"],
+            "BytesReceived": v.get("lora.BytesReceived"),
         }
     except Exception as e:  # noqa: BLE001  (a different h1 layout must not stop publish)
         log("WARN h1 Beacon decode failed:", e)
@@ -241,11 +244,12 @@ def h1_beacon(pay):
 # --------------------------------------------------------------------------- data
 # Electra's F Prime dictionaries live in proves-electra-ops: flight software 5f58e2a on `portable-gds`
 # for frames before H1_SWAP, the h1 image's on main after it. The decoder is proves-electra-ops
-# tools/tinygs_pass.py. All are optional: without them event frames are only tagged "event" (and h1
-# Beacons stay undecoded, with a WARN).
+# tools/tinygs_pass.py. All are optional: without them event frames are only tagged "event", and h1
+# Beacons stay undecoded, which STATUS raises as an ALERT. The h1 dictionary is pinned to the commit that froze it
+# with the flight image (v2.0.2 shares it); a ref is `origin/<branch>:<path>` or `<commit>:<path>`.
 DICT_REF = os.environ.get("ELECTRA_DICT_REF", "origin/portable-gds:gds/dict/ReferenceDeploymentTopologyDictionary.json")
 H1_DICT_REF = os.environ.get("ELECTRA_H1_DICT_REF",
-                             "origin/main:ops/dictionaries/h1/ReferenceDeploymentTopologyDictionary.json")
+                             "caa9275d3:ops/dictionaries/h1/ReferenceDeploymentTopologyDictionary.json")
 _DEC = {}
 
 
@@ -259,9 +263,11 @@ def fprime(t=None):
             import importlib.util
 
             path = f"{ROOT}/electra_dict.json" if era == "old" else f"{ROOT}/electra_dict_h1.json"
-            # ROOT persists on the runner: the h1 dictionary is re-read each process so fixes on main land
+            # ROOT persists on the runner: the h1 dictionary is re-read each process so a changed ref lands
             if era == "h1" or not os.path.exists(path):
-                git("fetch", "-q", "origin", ref.split(":")[0].split("/", 1)[1], check=False)
+                rev = ref.split(":")[0]
+                git("fetch", "-q", "origin", rev.split("/", 1)[1] if rev.startswith("origin/") else "main",
+                    check=False)
                 text = git("show", ref)
                 if not text.strip():
                     raise RuntimeError(f"git show {ref} is empty")
@@ -897,7 +903,8 @@ def write_pass(folder, frames, coverage, start, end, expect, final, meta, la_pas
         rx = receptions(f)
         b = f["beacon"] or {}
         dec = [b.get(k, "") for k in ("BootCount", "CurrentMode", "Voltage", "CurrentSequenceNumber", "BytesReceived")]
-        dec.append(" ".join(str(x) for x in b["AngularVelocity"]) if b.get("AngularVelocity") else "")
+        dec.append(" ".join(str(x) for x in b["AngularVelocity"]) if b.get("AngularVelocity")
+                   else b.get("AngularVelocityMagnitude", ""))
         kind = "+".join(f["kinds"]) or "?"
         if rx is None:
             missing += 1
@@ -1001,7 +1008,9 @@ def beacon_list(win):
             "sc_gap_s": (f["sc_time"] - prev_sc) if f["sc_time"] and prev_sc else None,
             "ComCcsdsLora.authenticatelora.CurrentSequenceNumber": b["CurrentSequenceNumber"],
             "ReferenceDeployment.lora.BytesReceived": b["BytesReceived"],
-            "ReferenceDeployment.imuManager.AngularVelocity": dict(zip("xyz", b.get("AngularVelocity") or [])),
+            **({"ReferenceDeployment.imuManager.AngularVelocity": dict(zip("xyz", b["AngularVelocity"]))}
+               if b.get("AngularVelocity") else
+               {"ReferenceDeployment.detumbleManager.AngularVelocityMagnitude": b.get("AngularVelocityMagnitude")}),
             "ReferenceDeployment.ina219SysManager.Voltage": b["Voltage"],
             "stations": ([{"station": r["station"], "t": iso(r["t"]), "rssi_dbm": r["rssi"], "snr_db": r["snr"],
                            "freq_error_hz": r["freq_error"]} for r in rx] if rx is not None
@@ -1086,6 +1095,17 @@ def write_status(state, frames):
                 why.append(f"Voltage {b['Voltage']} V < {V_MIN} V (SysPower {b['SysPower']} W)")
         if why and f["crc_ok"]:
             alerts.append((f, why))
+    recent = [f for f in frames if f["t"] >= t_now - dt.timedelta(days=2) and f["crc_ok"]]
+    for f in recent:
+        if "Beacon" in f["kinds"] and not f["beacon"]:
+            ref = H1_DICT_REF if f["t"] >= H1_SWAP else DICT_REF
+            alerts.append((f, [f"Beacon did not decode (dictionary missing or changed: {ref})"]))
+    prev = None
+    for f in (f for f in recent if f["beacon"] and f["sc_time"]):
+        if prev and f["sc_time"] < prev["sc_time"] - SC_BACKWARDS_S:
+            alerts.append((f, [(f"spacecraft time {f['sc_time'] - prev['sc_time']} s behind the Beacon received "
+                                f"{iso(prev['t'])}: possible reset")]))
+        prev = f
     for f in frames:
         if f["t"] < max(t_now - dt.timedelta(days=2), V202_BOOT) or "event" not in f["kinds"]:
             continue
@@ -1096,8 +1116,7 @@ def write_status(state, frames):
         hits = sorted({m.group(1) for item in text.split(" | ")
                        if (m := re.match(r"EVT ([\w.]+)\(", item)) and m.group(1).endswith(BOOT_EVENTS)})
         if hits and not any(a <= f["t"] <= b for a, b in KNOWN_BOOTS):
-            alerts.append((f, [(f"boot event(s) {', '.join(hits)}: possible reset (ProjectVersion also answers a "
-                                "VERSION command)")]))
+            alerts.append((f, [f"startup event(s) {', '.join(hits)}: possible reset"]))
     alerts.sort(key=lambda fw: fw[0]["t"])
     last = bea[-1] if bea else None
     known = [(f, w) for f, w in alerts if f["id"] in KNOWN_ALERTS]
@@ -1106,11 +1125,12 @@ def write_status(state, frames):
     if alerts:
         lines += ["# ALERT", ""]
         lines += [f"- {iso(f['t'])} ({_fmt_st(f)}): {'; '.join(w)} (TinyGS {f['id']})" for f, w in alerts[-15:]]
-        lines += [f"- {len(alerts)} alerting Beacon(s) in the last 48 h", ""]
+        lines += [f"- {len(alerts)} alert(s) in the last 48 h", ""]
     else:
         lines += [(f"ALERT: none in the last 48 h (BootCount > {BOOT_BASE_V202} since the v2.0.2 boot, "
                    f"{BOOT_BASE_H1} since the h1 swap, {BOOT_BASE} before; mode != {MODE_OK}; "
-                   f"an abnormal Voltage < {V_MIN} V; or boot events after the v2.0.2 boot)"), ""]
+                   f"an abnormal Voltage < {V_MIN} V; a Beacon that won't decode; spacecraft time going backwards; or "
+                   "startup events after the v2.0.2 boot)"), ""]
     if known:
         lines += ["Known, expected (not an alert):", ""]
         lines += [f"- {iso(f['t'])}: {'; '.join(w)} — {KNOWN_ALERTS[f['id']]} (TinyGS {f['id']})" for f, w in known]

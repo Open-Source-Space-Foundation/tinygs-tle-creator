@@ -84,14 +84,15 @@ class H1Beacon(unittest.TestCase):
 
 
 class KnownAlerts(unittest.TestCase):
-    def status(self, *beacons, events=()):
+    def status(self, *beacons, events=(), sc=None, extra=()):
+        """STATUS.md for Beacons (id, t, BootCount, mode, V); sc overrides their spacecraft times."""
         import tempfile
 
         frames = [{"id": fid, "t": t, "sc_time": None, "crc_ok": True, "fc": 0, "kinds": ["event"],
-                   "n_stations": 1, "raw": "", "beacon": None} for fid, t in events]
+                   "n_stations": 1, "raw": "", "beacon": None} for fid, t in events] + list(extra)
         for k, (fid, t, boot, mode, v) in enumerate(beacons):
-            frames.append({"id": fid, "t": t, "sc_time": int(t.timestamp()), "crc_ok": True, "fc": k,
-                           "kinds": ["Beacon"], "n_stations": 1, "raw": "",
+            frames.append({"id": fid, "t": t, "sc_time": sc[k] if sc else int(t.timestamp()), "crc_ok": True,
+                           "fc": k, "kinds": ["Beacon"], "n_stations": 1, "raw": "",
                            "beacon": {"BootCount": boot, "CurrentMode": mode, "Voltage": v, "SysPower": 0.0,
                                       "SolPower": 0.0, "CurrentSequenceNumber": 1, "BytesReceived": 0}})
         with tempfile.TemporaryDirectory() as d, mock.patch.object(eo, "OPS", d), \
@@ -100,6 +101,10 @@ class KnownAlerts(unittest.TestCase):
             frames.sort(key=lambda f: f["t"])
             eo.write_status({}, frames)
             return open(f"{d}/ops/scraper/STATUS.md").read()
+
+    def head(self, *beacons, evt="", **kw):
+        with mock.patch.object(eo, "contents", return_value=evt):
+            return self.status(*beacons, **kw).split("# TinyGS scraper status")[0]
 
     def test_v202_boot_beacon_is_known_and_later_resets_alert(self):
         boot = eo.V202_BOOT + dt.timedelta(seconds=84)
@@ -112,20 +117,37 @@ class KnownAlerts(unittest.TestCase):
             s = self.status((known_id, boot, 1, 0, 0.0), ("reset", boot + dt.timedelta(minutes=30), again, 2, 10.5))
             self.assertIn(f"BootCount {again} > 1", s.split("# TinyGS scraper status")[0])
 
-    def test_boot_events_alert_outside_known_boots_even_at_bootcount_1(self):
-        boot = eo.V202_BOOT + dt.timedelta(seconds=84)
-        evt = "EVT version.ProjectVersion(version=) | EVT startupManager.BootCountUpdateFailure()"
+    def test_startup_events_alert_outside_known_boots_even_at_bootcount_1(self):
+        boot = eo.V202_BOOT + dt.timedelta(seconds=7)  # the 07:39:47Z version frame
+        evt = "EVT version.FrameworkVersion(version=) | EVT version.LibraryVersions(version=)"
 
         def with_event(t):
-            frames = [("b1", t, 1, 2, 10.5)]
-            with mock.patch.object(eo, "contents", return_value=evt):
-                s = self.status(*frames, events=[("e1", t)])
-            return s.split("# TinyGS scraper status")[0]
+            return self.head(("b1", t, 1, 2, 10.5), events=[("e1", t)], evt=evt)
 
         self.assertNotIn("# ALERT", with_event(boot))  # the known trial boot
         head = with_event(boot + dt.timedelta(minutes=40))  # a reset that still reads BootCount 1
         self.assertIn("# ALERT", head)
-        self.assertIn("startupManager.BootCountUpdateFailure, version.ProjectVersion", head)
+        self.assertIn("version.FrameworkVersion, version.LibraryVersions", head)
+
+    def test_version_and_next_boot_replies_do_not_alert(self):
+        t = eo.V202_BOOT + dt.timedelta(hours=1)
+        evt = ("EVT version.ProjectVersion(version=) | EVT cmdDisp.OpCodeDispatched(Opcode=CdhCore.version.VERSION, "
+               "port=4) | EVT updater.SetNextBoot(next=TEST)")
+        self.assertNotIn("# ALERT", self.head(("b1", t, 1, 2, 10.5), events=[("e1", t)], evt=evt))
+
+    def test_beacon_that_does_not_decode_alerts(self):
+        t = eo.V202_BOOT + dt.timedelta(hours=1)
+        bad = {"id": "bad", "t": t, "sc_time": int(t.timestamp()), "crc_ok": True, "fc": 9, "kinds": ["Beacon"],
+               "n_stations": 1, "raw": "", "beacon": None}
+        self.assertNotIn("# ALERT", self.head(("ok", t, 1, 2, 10.5)))
+        self.assertIn("Beacon did not decode", self.head(("ok", t, 1, 2, 10.5), extra=[bad]))
+
+    def test_spacecraft_clock_going_backwards_alerts(self):
+        t = eo.V202_BOOT + dt.timedelta(hours=1)
+        pair = (("a", t, 1, 2, 10.5), ("b", t + dt.timedelta(minutes=30), 1, 2, 10.5))
+        self.assertNotIn("# ALERT", self.head(*pair))
+        head = self.head(*pair, sc=[int(t.timestamp()), 500])  # the clock restarted near zero
+        self.assertIn("possible reset", head)
 
     def test_undecodable_event_frame_alerts(self):
         t = eo.V202_BOOT + dt.timedelta(hours=1)
