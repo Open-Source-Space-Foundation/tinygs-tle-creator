@@ -162,6 +162,20 @@ class KnownAlerts(unittest.TestCase):
             head = self.status(("b1", t, 1, 2, 10.5), events=[("e1", t)]).split("# TinyGS scraper status")[0]
         self.assertIn("did not decode", head)
 
+    def test_radio_bytes_sent_falling_alerts_in_packet_time_order(self):
+        t = eo.V202_BOOT + dt.timedelta(hours=1)
+        t0 = int(t.timestamp())
+
+        def radio(fid, rx_min, pkt, n):
+            return {"id": fid, "t": t + dt.timedelta(minutes=rx_min), "sc_time": None, "crc_ok": True, "fc": 0,
+                    "kinds": ["tlm11", "tlm8"], "n_stations": 1, "raw": "", "beacon": None,
+                    "bytes_sent": (t0 + pkt, n)}
+
+        steady = [radio("a", 0, 0, 1000), radio("b", 2, 60, 2000), radio("late", 3, 30, 1500), radio("dup", 4, 60, 2000)]  # late, queued and repeated packets
+        self.assertNotIn("# ALERT", self.head(extra=steady))
+        head = self.head(extra=steady + [radio("reset", 5, 200, 248)])  # the counter restarts: a reboot
+        self.assertIn("radio BytesSent fell from 2000 to 248", head)
+
 
 if __name__ == "__main__":
     unittest.main()
