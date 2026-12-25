@@ -59,6 +59,8 @@ tinygs_fetch.py  ──► tinygs_packets_latest.json ──► proves_track.py 
 | `tinygs_tle/proves_track.py` | dedupes newly-fetched packets into a CSV log (`data/log.csv`), with basic health alerts (reboot, uplink activity, non-beacon frames) |
 | `tinygs_tle/tinygs_details_batch.py` | rate-limited (1 page load/min, 25/run) fetch of per-packet detail JSON for log entries that don't have one yet |
 | `tinygs_tle/tinygs_packet_detail.py` | fetches one packet's detail JSON (per-station doppler, `frequency_error`, rssi, snr, `usec_time`) |
+| `tinygs_tle/tinygs_station_batch.py` | paced (1 page/min minimum, 25/run and 25/UTC-day caps, 25 min run budget, one worker, shared details lockfile, resumable) fetch of public station profile pages for the stations in the Electra packet details, anonymous unless `TINYGS_STATIONS_USE_AUTH=1`; stores only the station endpoint's setup fields (`PROFILE_FIELDS`: antenna, antennaBand, description, version, status and counters; pictures as a count; no location, IP or RSSI); exit 1 = challenge (24 h+ back-off, also refused while the shared `.challenge-backoff` is under 24 h old), 5 = other failure (1 h back-off), 6 = crash (no back-off); `_pilot`/`_list` captures are never archived; run via `scripts/cloud.sh stations` |
+| `tinygs_tle/tinygs_station_profile.py` | loads one station profile page and captures every `api.tinygs.com` response; flags access challenges (403/429/503, `cf-mitigated`, "Just a moment"). The default URL template was verified by the 12-20 pilot |
 | `tinygs_tle/fit_tle.py` | the actual orbit-determination fitter — turns `data/details/*.json` into a TLE |
 
 ## The Doppler observable
