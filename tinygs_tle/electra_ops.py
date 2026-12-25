@@ -76,6 +76,14 @@ BOOT_BASE, MODE_OK, V_MIN = 38, 2, 9.5
 # That reset was boot 39, so the BootCount alert base moves with it.
 H1_SWAP = dt.datetime(2026, 12, 21, 16, 7, 27, tzinfo=UTC)
 BOOT_BASE_H1 = 39
+# v2.0.2 (same dictionary as h1) went on trial with a boot at 2026-12-25 07:38:44Z (Electra clock) and starts its
+# own BootCount at 1. Any later reset alerts: another v2.0.2 boot reads 2+, a fall-back to v2.0.1 reads 40.
+V202_BOOT = dt.datetime(2026, 12, 25, 7, 38, 44, tzinfo=UTC)
+BOOT_BASE_V202 = 1
+# Alerting Beacons already explained, by TinyGS id: listed as known instead of under ALERT.
+KNOWN_ALERTS = {
+    "01a2ac24-9405-76aa-8d97-bc1b18f74df1": "v2.0.2 trial boot 2026-12-25 07:38:44Z, channels not yet sampled",
+}
 V_BATT_MIN = 7.4  # 2S Li-ion, about 3.7 V per cell
 V_BATT_BAND_MAX = 8.5  # battery-connected readings sit at 8.3-8.42 V
 # The sys INA219 averages 16 conversions (badc 12, ~8.5 ms), so a reading that spans the battery switching
@@ -147,6 +155,8 @@ def crc16(d):
 
 
 def boot_base(t):
+    if t and t >= V202_BOOT:
+        return BOOT_BASE_V202
     return BOOT_BASE_H1 if t and t >= H1_SWAP else BOOT_BASE
 
 
@@ -1070,14 +1080,21 @@ def write_status(state, frames):
         if why and f["crc_ok"]:
             alerts.append((f, why))
     last = bea[-1] if bea else None
+    known = [(f, w) for f, w in alerts if f["id"] in KNOWN_ALERTS]
+    alerts = [(f, w) for f, w in alerts if f["id"] not in KNOWN_ALERTS]
     lines = []
     if alerts:
         lines += ["# ALERT", ""]
         lines += [f"- {iso(f['t'])} ({_fmt_st(f)}): {'; '.join(w)} (TinyGS {f['id']})" for f, w in alerts[-15:]]
         lines += [f"- {len(alerts)} alerting Beacon(s) in the last 48 h", ""]
     else:
-        lines += [(f"ALERT: none in the last 48 h (BootCount > {BOOT_BASE_H1} since the h1 swap, {BOOT_BASE} "
-                   f"before; mode != {MODE_OK}; or an abnormal Voltage < {V_MIN} V)"), ""]
+        lines += [(f"ALERT: none in the last 48 h (BootCount > {BOOT_BASE_V202} since the v2.0.2 boot, "
+                   f"{BOOT_BASE_H1} since the h1 swap, {BOOT_BASE} before; mode != {MODE_OK}; "
+                   f"or an abnormal Voltage < {V_MIN} V)"), ""]
+    if known:
+        lines += ["Known, expected (not an alert):", ""]
+        lines += [f"- {iso(f['t'])}: {'; '.join(w)} — {KNOWN_ALERTS[f['id']]} (TinyGS {f['id']})" for f, w in known]
+        lines += [""]
     if vnotes:
         lines += [f"Voltage note (not an alert): {len(vnotes)} Beacon(s) in the last 48 h read "
                   f"{min(f['beacon']['Voltage'] for f in vnotes)}..{max(f['beacon']['Voltage'] for f in vnotes)} V "

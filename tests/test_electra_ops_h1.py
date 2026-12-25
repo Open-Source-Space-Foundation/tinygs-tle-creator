@@ -1,6 +1,7 @@
 """Frames after the h1 swap take their Beacon from the h1 dictionary; older frames keep the fixed offsets."""
 import datetime as dt
 import importlib
+import os
 import struct
 import unittest
 from unittest import mock
@@ -76,9 +77,38 @@ class H1Beacon(unittest.TestCase):
     def test_old_short_beacon_is_not_a_beacon(self):
         self.assertEqual(eo.decode(frame(1, 65), BEFORE)["kinds"], ["tlm1"])
 
-    def test_boot_base_moves_with_the_swap(self):
-        self.assertEqual((eo.boot_base(BEFORE), eo.boot_base(AFTER)), (38, 39))
+    def test_boot_base_moves_with_each_image(self):
+        v202 = eo.V202_BOOT + dt.timedelta(hours=1)
+        self.assertEqual((eo.boot_base(BEFORE), eo.boot_base(AFTER), eo.boot_base(v202)), (38, 39, 1))
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KnownAlerts(unittest.TestCase):
+    def status(self, *beacons):
+        import tempfile
+
+        frames = []
+        for k, (fid, t, boot, mode, v) in enumerate(beacons):
+            frames.append({"id": fid, "t": t, "sc_time": int(t.timestamp()), "crc_ok": True, "fc": k,
+                           "kinds": ["Beacon"], "n_stations": 1, "raw": "",
+                           "beacon": {"BootCount": boot, "CurrentMode": mode, "Voltage": v, "SysPower": 0.0,
+                                      "SolPower": 0.0, "CurrentSequenceNumber": 1, "BytesReceived": 0}})
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(eo, "OPS", d), \
+                mock.patch.object(eo, "now", return_value=eo.V202_BOOT + dt.timedelta(hours=2)):
+            os.makedirs(f"{d}/ops/scraper")
+            eo.write_status({}, frames)
+            return open(f"{d}/ops/scraper/STATUS.md").read()
+
+    def test_v202_boot_beacon_is_known_and_later_resets_alert(self):
+        boot = eo.V202_BOOT + dt.timedelta(seconds=84)
+        known_id = next(iter(eo.KNOWN_ALERTS))
+        quiet = self.status((known_id, boot, 1, 0, 0.0), ("ok", boot + dt.timedelta(minutes=5), 1, 2, 10.5))
+        head = quiet.split("# TinyGS scraper status")[0]
+        self.assertNotIn("# ALERT", head)
+        self.assertIn("Known, expected", head)
+        for again in (2, 40):  # another v2.0.2 boot, or a fall-back to v2.0.1
+            s = self.status((known_id, boot, 1, 0, 0.0), ("reset", boot + dt.timedelta(minutes=30), again, 2, 10.5))
+            self.assertIn(f"BootCount {again} > 1", s.split("# TinyGS scraper status")[0])
