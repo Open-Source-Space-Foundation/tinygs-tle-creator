@@ -177,6 +177,8 @@ class KnownAlerts(unittest.TestCase):
         self.assertIn("radio BytesSent fell from 2000 to 248", head)
         clock_reset = self.head(extra=steady + [radio("rtc0", 5, -t0 + 600, 248)])  # stamped 1970: clock restarted
         self.assertIn("far from its receipt: clock reset?", clock_reset)
+        undecoded = dict(radio("bad", 6, 300, 0), bytes_sent=None)
+        self.assertIn("Radio packet did not decode", self.head(extra=steady + [undecoded]))
         self.assertNotIn("BytesSent fell", clock_reset)
 
     def test_known_boot_counter_restart_is_not_an_alert_whenever_it_arrives(self):

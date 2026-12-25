@@ -1119,6 +1119,8 @@ def write_status(state, frames):
         if "Beacon" in f["kinds"] and not f["beacon"]:
             ref = H1_DICT_REF if f["t"] >= H1_SWAP else DICT_REF
             alerts.append((f, [f"Beacon did not decode (dictionary missing or changed: {ref})"]))
+        if "tlm8" in f["kinds"] and f["t"] >= H1_SWAP and not f.get("bytes_sent"):
+            alerts.append((f, [f"Radio packet did not decode (dictionary missing or changed: {H1_DICT_REF})"]))
     # A reset sets the clock back for good; a late TinyGS copy of an older Beacon sits behind its neighbours on
     # both sides, so it is skipped and the clock is judged against the Beacon after it.
     timed, prev = [f for f in recent if f["beacon"] and f["sc_time"]], None
