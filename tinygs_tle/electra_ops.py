@@ -1089,7 +1089,11 @@ def write_status(state, frames):
     for f in frames:
         if f["t"] < max(t_now - dt.timedelta(days=2), V202_BOOT) or "event" not in f["kinds"]:
             continue
-        hits = sorted({m.group(1) for item in contents(f["raw"], f["t"]).split(" | ")
+        text = contents(f["raw"], f["t"])
+        if not text or text.startswith("decode error"):
+            alerts.append((f, ["event frame did not decode, so boot events can't be checked: fix the dictionary"]))
+            continue
+        hits = sorted({m.group(1) for item in text.split(" | ")
                        if (m := re.match(r"EVT ([\w.]+)\(", item)) and m.group(1).endswith(BOOT_EVENTS)})
         if hits and not any(a <= f["t"] <= b for a, b in KNOWN_BOOTS):
             alerts.append((f, [(f"boot event(s) {', '.join(hits)}: possible reset (ProjectVersion also answers a "

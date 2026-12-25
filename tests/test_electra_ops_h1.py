@@ -82,9 +82,6 @@ class H1Beacon(unittest.TestCase):
         self.assertEqual((eo.boot_base(BEFORE), eo.boot_base(AFTER), eo.boot_base(v202)), (38, 39, 1))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class KnownAlerts(unittest.TestCase):
     def status(self, *beacons, events=()):
@@ -129,3 +126,13 @@ class KnownAlerts(unittest.TestCase):
         head = with_event(boot + dt.timedelta(minutes=40))  # a reset that still reads BootCount 1
         self.assertIn("# ALERT", head)
         self.assertIn("startupManager.BootCountUpdateFailure, version.ProjectVersion", head)
+
+    def test_undecodable_event_frame_alerts(self):
+        t = eo.V202_BOOT + dt.timedelta(hours=1)
+        with mock.patch.object(eo, "contents", return_value=""):
+            head = self.status(("b1", t, 1, 2, 10.5), events=[("e1", t)]).split("# TinyGS scraper status")[0]
+        self.assertIn("did not decode", head)
+
+
+if __name__ == "__main__":
+    unittest.main()
