@@ -141,6 +141,8 @@ class KnownAlerts(unittest.TestCase):
                "n_stations": 1, "raw": "", "beacon": None}
         self.assertNotIn("# ALERT", self.head(("ok", t, 1, 2, 10.5)))
         self.assertIn("Beacon did not decode", self.head(("ok", t, 1, 2, 10.5), extra=[bad]))
+        bad_known = dict(bad, id=next(iter(eo.KNOWN_ALERTS)))
+        self.assertIn("# ALERT", self.head(("ok", t, 1, 2, 10.5), extra=[bad_known]))
 
     def test_spacecraft_clock_going_backwards_alerts(self):
         t = eo.V202_BOOT + dt.timedelta(hours=1)
@@ -148,6 +150,11 @@ class KnownAlerts(unittest.TestCase):
         self.assertNotIn("# ALERT", self.head(*pair))
         head = self.head(*pair, sc=[int(t.timestamp()), 500])  # the clock restarted near zero
         self.assertIn("possible reset", head)
+        late = (("a", t, 1, 2, 10.5), ("old", t + dt.timedelta(minutes=1), 1, 2, 10.5),
+                ("c", t + dt.timedelta(minutes=2), 1, 2, 10.5))
+        t0 = int(t.timestamp())
+        self.assertNotIn("# ALERT", self.head(*late, sc=[t0, t0 - 3600, t0 + 120]))  # a late copy of an old Beacon
+        self.assertIn("possible reset", self.head(*late, sc=[t0, 500, 620]))  # a restart the next Beacon confirms
 
     def test_undecodable_event_frame_alerts(self):
         t = eo.V202_BOOT + dt.timedelta(hours=1)

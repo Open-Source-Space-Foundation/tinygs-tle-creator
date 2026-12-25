@@ -1100,9 +1100,14 @@ def write_status(state, frames):
         if "Beacon" in f["kinds"] and not f["beacon"]:
             ref = H1_DICT_REF if f["t"] >= H1_SWAP else DICT_REF
             alerts.append((f, [f"Beacon did not decode (dictionary missing or changed: {ref})"]))
-    prev = None
-    for f in (f for f in recent if f["beacon"] and f["sc_time"]):
+    # A reset sets the clock back for good; a late TinyGS copy of an older Beacon sits behind its neighbours on
+    # both sides, so it is skipped and the clock is judged against the Beacon after it.
+    timed, prev = [f for f in recent if f["beacon"] and f["sc_time"]], None
+    for i, f in enumerate(timed):
+        nxt = timed[i + 1] if i + 1 < len(timed) else None
         if prev and f["sc_time"] < prev["sc_time"] - SC_BACKWARDS_S:
+            if nxt and nxt["sc_time"] >= prev["sc_time"] - SC_BACKWARDS_S:
+                continue  # late copy
             alerts.append((f, [(f"spacecraft time {f['sc_time'] - prev['sc_time']} s behind the Beacon received "
                                 f"{iso(prev['t'])}: possible reset")]))
         prev = f
@@ -1119,8 +1124,10 @@ def write_status(state, frames):
             alerts.append((f, [f"startup event(s) {', '.join(hits)}: possible reset"]))
     alerts.sort(key=lambda fw: fw[0]["t"])
     last = bea[-1] if bea else None
-    known = [(f, w) for f, w in alerts if f["id"] in KNOWN_ALERTS]
-    alerts = [(f, w) for f, w in alerts if f["id"] not in KNOWN_ALERTS]
+    # Known by frame id, but never a decode failure: that is about the scraper, not the frame
+    is_known = lambda f, w: f["id"] in KNOWN_ALERTS and not any("did not decode" in x for x in w)
+    known = [(f, w) for f, w in alerts if is_known(f, w)]
+    alerts = [(f, w) for f, w in alerts if not is_known(f, w)]
     lines = []
     if alerts:
         lines += ["# ALERT", ""]
@@ -1185,7 +1192,7 @@ def write_status(state, frames):
         day = [f for f in bea if f["t"] > t_now - dt.timedelta(hours=24)]
         if day:
             seqs = [f["beacon"]["CurrentSequenceNumber"] for f in day]
-            rxb = [f["beacon"]["BytesReceived"] for f in day]
+            rxb = [f["beacon"]["BytesReceived"] for f in day if f["beacon"]["BytesReceived"] is not None] or ["?"]
             vs = [f["beacon"]["Voltage"] for f in day]
             lines += [f"Last 24 h: {len(day)} Beacons; CurrentSequenceNumber {min(seqs)}..{max(seqs)}; "
                       f"BytesReceived {min(rxb)}..{max(rxb)}; Voltage {min(vs)}..{max(vs)} V.", ""]
