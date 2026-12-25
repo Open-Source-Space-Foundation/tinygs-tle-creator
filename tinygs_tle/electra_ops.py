@@ -76,10 +76,17 @@ BOOT_BASE, MODE_OK, V_MIN = 38, 2, 9.5
 # That reset was boot 39, so the BootCount alert base moves with it.
 H1_SWAP = dt.datetime(2026, 12, 21, 16, 7, 27, tzinfo=UTC)
 BOOT_BASE_H1 = 39
-# v2.0.2 (same dictionary as h1) went on trial with a boot at 2026-12-25 07:38:44Z (Electra clock) and starts its
-# own BootCount at 1. Any later reset alerts: another v2.0.2 boot reads 2+, a fall-back to v2.0.1 reads 40.
+# v2.0.2 (same dictionary as h1) went on trial with a boot at 2026-12-25 07:38:44Z (Electra clock). Its boot counter
+# write failed (BootCountUpdateFailure), so it reads BootCount 1, and v2.0.1 may have lost /boot_count.bin too: a
+# reset can read 1 again. BootCount > 1 still alerts, but the reset signal that doesn't depend on the counter is the
+# boot-time events (BOOT_EVENTS), which alert outside KNOWN_BOOTS.
 V202_BOOT = dt.datetime(2026, 12, 25, 7, 38, 44, tzinfo=UTC)
 BOOT_BASE_V202 = 1
+BOOT_EVENTS = ("version.ProjectVersion", "version.FrameworkVersion", "updater.SetNextBoot",
+               "startupManager.BootCountUpdateFailure")
+KNOWN_BOOTS = [  # (first, last) receipt time of boot events already explained
+    (dt.datetime(2026, 12, 25, 7, 38, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC)),
+]
 # Alerting Beacons already explained, by TinyGS id: listed as known instead of under ALERT.
 KNOWN_ALERTS = {
     "01a2ac24-9405-76aa-8d97-bc1b18f74df1": "v2.0.2 trial boot 2026-12-25 07:38:44Z, channels not yet sampled",
@@ -1079,6 +1086,15 @@ def write_status(state, frames):
                 why.append(f"Voltage {b['Voltage']} V < {V_MIN} V (SysPower {b['SysPower']} W)")
         if why and f["crc_ok"]:
             alerts.append((f, why))
+    for f in frames:
+        if f["t"] < max(t_now - dt.timedelta(days=2), V202_BOOT) or "event" not in f["kinds"]:
+            continue
+        hits = sorted({m.group(1) for item in contents(f["raw"], f["t"]).split(" | ")
+                       if (m := re.match(r"EVT ([\w.]+)\(", item)) and m.group(1).endswith(BOOT_EVENTS)})
+        if hits and not any(a <= f["t"] <= b for a, b in KNOWN_BOOTS):
+            alerts.append((f, [(f"boot event(s) {', '.join(hits)}: possible reset (ProjectVersion also answers a "
+                                "VERSION command)")]))
+    alerts.sort(key=lambda fw: fw[0]["t"])
     last = bea[-1] if bea else None
     known = [(f, w) for f, w in alerts if f["id"] in KNOWN_ALERTS]
     alerts = [(f, w) for f, w in alerts if f["id"] not in KNOWN_ALERTS]
@@ -1090,7 +1106,7 @@ def write_status(state, frames):
     else:
         lines += [(f"ALERT: none in the last 48 h (BootCount > {BOOT_BASE_V202} since the v2.0.2 boot, "
                    f"{BOOT_BASE_H1} since the h1 swap, {BOOT_BASE} before; mode != {MODE_OK}; "
-                   f"or an abnormal Voltage < {V_MIN} V)"), ""]
+                   f"an abnormal Voltage < {V_MIN} V; or boot events after the v2.0.2 boot)"), ""]
     if known:
         lines += ["Known, expected (not an alert):", ""]
         lines += [f"- {iso(f['t'])}: {'; '.join(w)} — {KNOWN_ALERTS[f['id']]} (TinyGS {f['id']})" for f, w in known]

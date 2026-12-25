@@ -87,10 +87,11 @@ if __name__ == "__main__":
 
 
 class KnownAlerts(unittest.TestCase):
-    def status(self, *beacons):
+    def status(self, *beacons, events=()):
         import tempfile
 
-        frames = []
+        frames = [{"id": fid, "t": t, "sc_time": None, "crc_ok": True, "fc": 0, "kinds": ["event"],
+                   "n_stations": 1, "raw": "", "beacon": None} for fid, t in events]
         for k, (fid, t, boot, mode, v) in enumerate(beacons):
             frames.append({"id": fid, "t": t, "sc_time": int(t.timestamp()), "crc_ok": True, "fc": k,
                            "kinds": ["Beacon"], "n_stations": 1, "raw": "",
@@ -99,6 +100,7 @@ class KnownAlerts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(eo, "OPS", d), \
                 mock.patch.object(eo, "now", return_value=eo.V202_BOOT + dt.timedelta(hours=2)):
             os.makedirs(f"{d}/ops/scraper")
+            frames.sort(key=lambda f: f["t"])
             eo.write_status({}, frames)
             return open(f"{d}/ops/scraper/STATUS.md").read()
 
@@ -112,3 +114,18 @@ class KnownAlerts(unittest.TestCase):
         for again in (2, 40):  # another v2.0.2 boot, or a fall-back to v2.0.1
             s = self.status((known_id, boot, 1, 0, 0.0), ("reset", boot + dt.timedelta(minutes=30), again, 2, 10.5))
             self.assertIn(f"BootCount {again} > 1", s.split("# TinyGS scraper status")[0])
+
+    def test_boot_events_alert_outside_known_boots_even_at_bootcount_1(self):
+        boot = eo.V202_BOOT + dt.timedelta(seconds=84)
+        evt = "EVT version.ProjectVersion(version=) | EVT startupManager.BootCountUpdateFailure()"
+
+        def with_event(t):
+            frames = [("b1", t, 1, 2, 10.5)]
+            with mock.patch.object(eo, "contents", return_value=evt):
+                s = self.status(*frames, events=[("e1", t)])
+            return s.split("# TinyGS scraper status")[0]
+
+        self.assertNotIn("# ALERT", with_event(boot))  # the known trial boot
+        head = with_event(boot + dt.timedelta(minutes=40))  # a reset that still reads BootCount 1
+        self.assertIn("# ALERT", head)
+        self.assertIn("startupManager.BootCountUpdateFailure, version.ProjectVersion", head)
