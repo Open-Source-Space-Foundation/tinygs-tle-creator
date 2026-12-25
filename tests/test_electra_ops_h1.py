@@ -175,6 +175,21 @@ class KnownAlerts(unittest.TestCase):
         self.assertNotIn("# ALERT", self.head(extra=steady))
         head = self.head(extra=steady + [radio("reset", 5, 200, 248)])  # the counter restarts: a reboot
         self.assertIn("radio BytesSent fell from 2000 to 248", head)
+        clock_reset = self.head(extra=steady + [radio("rtc0", 5, -t0 + 600, 248)])  # stamped 1970: clock restarted
+        self.assertIn("far from its receipt: clock reset?", clock_reset)
+        self.assertNotIn("BytesSent fell", clock_reset)
+
+    def test_known_boot_counter_restart_is_not_an_alert_whenever_it_arrives(self):
+        pre = eo.KNOWN_BOOTS_PKT[0][0] - dt.timedelta(minutes=2)
+        post = dt.datetime(2026, 12, 25, 7, 39, 14, tzinfo=dt.timezone.utc)
+
+        def radio(fid, pkt, rx, n):
+            return {"id": fid, "t": rx, "sc_time": None, "crc_ok": True, "fc": 0, "kinds": ["tlm8"],
+                    "n_stations": 1, "raw": "", "beacon": None, "bytes_sent": (int(pkt.timestamp()), n)}
+
+        late = post + dt.timedelta(minutes=30)  # the first post-boot Radio packet reaches TinyGS late
+        head = self.head(extra=[radio("pre", pre, pre + dt.timedelta(seconds=35), 4061992), radio("post", post, late, 248)])
+        self.assertNotIn("# ALERT", head)
 
 
 if __name__ == "__main__":

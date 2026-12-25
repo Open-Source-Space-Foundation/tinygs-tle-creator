@@ -89,6 +89,9 @@ BOOT_EVENTS = ("version.FrameworkVersion", "version.LibraryVersions", "startupMa
 KNOWN_BOOTS = [  # (first, last) receipt time of boot events already explained
     (dt.datetime(2026, 12, 25, 7, 39, 40, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC)),
 ]
+# Packet times of the known boot's counter restart (its first post-boot Radio packet is stamped 07:39:14Z)
+KNOWN_BOOTS_PKT = [(dt.datetime(2026, 12, 25, 7, 38, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC))]
+PKT_LAG_MAX = dt.timedelta(days=2)  # queued packets have arrived up to 7.5 h late; far more is a clock reset
 SC_BACKWARDS_S = 60  # a Beacon whose spacecraft time is this far behind the previous one's: the clock restarted
 # Alerting Beacons already explained, by TinyGS id: listed as known instead of under ALERT.
 KNOWN_ALERTS = {
@@ -1130,11 +1133,20 @@ def write_status(state, frames):
     # The radio's BytesSent restarts at 0 on every boot and rides in the Radio packet, which TinyGS lists even
     # while it drops Beacon-first h1 frames. Electra's clock survives a reboot, so in packet-time order the
     # counter only falls at a reset; receipt order would trip on late, queued packets.
-    radio = sorted(((f["bytes_sent"][0], f["bytes_sent"][1], f) for f in recent if f.get("bytes_sent")),
-                   key=lambda r: r[:2])
-    for (_, a, _), (_, b, f) in itertools.pairwise(radio):
-        if b < a and not any(lo <= f["t"] <= hi for lo, hi in KNOWN_BOOTS):
-            alerts.append((f, [f"radio BytesSent fell from {a} to {b}: possible reset"]))
+    # A packet stamped far from its receipt time means the clock itself restarted; it is left out of the order.
+    radio = []
+    for f in recent:
+        if not f.get("bytes_sent"):
+            continue
+        pkt = dt.datetime.fromtimestamp(f["bytes_sent"][0], UTC)
+        if not f["t"] - PKT_LAG_MAX <= pkt <= f["t"] + dt.timedelta(minutes=5):
+            alerts.append((f, [f"Radio packet stamped {iso(pkt)}, far from its receipt: clock reset?"]))
+            continue
+        radio.append((pkt, f["bytes_sent"][1], f))
+    radio.sort(key=lambda r: r[:2])
+    for (_, a, _), (pkt, b, f) in itertools.pairwise(radio):
+        if b < a and not any(lo <= pkt <= hi for lo, hi in KNOWN_BOOTS_PKT):
+            alerts.append((f, [f"radio BytesSent fell from {a} to {b} (packet {iso(pkt)}): possible reset"]))
     for f in frames:
         if f["t"] < max(t_now - dt.timedelta(days=2), V202_BOOT) or "event" not in f["kinds"]:
             continue
