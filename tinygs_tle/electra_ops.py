@@ -88,9 +88,13 @@ BOOT_BASE_V202 = 1
 BOOT_EVENTS = ("version.FrameworkVersion", "version.LibraryVersions", "startupManager.BootCountUpdateFailure")
 KNOWN_BOOTS = [  # (first, last) receipt time of boot events already explained
     (dt.datetime(2026, 12, 25, 7, 39, 40, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC)),
+    (dt.datetime(2026, 12, 28, 13, 9, tzinfo=UTC), dt.datetime(2026, 12, 28, 13, 12, tzinfo=UTC)),  # v2.0.3 install
 ]
-# Packet times of the known boot's counter restart (its first post-boot Radio packet is stamped 07:39:14Z)
-KNOWN_BOOTS_PKT = [(dt.datetime(2026, 12, 25, 7, 38, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC))]
+# Packet times of known boots' counter restarts (first post-boot Radio packets: 07:39:14Z, 12-28 13:09:06Z)
+KNOWN_BOOTS_PKT = [
+    (dt.datetime(2026, 12, 25, 7, 38, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC)),
+    (dt.datetime(2026, 12, 28, 13, 8, tzinfo=UTC), dt.datetime(2026, 12, 28, 13, 11, tzinfo=UTC)),  # v2.0.3, 13:09:06Z
+]
 PKT_LAG_MAX = dt.timedelta(days=2)  # queued packets have arrived up to 7.5 h late; far more is a clock reset
 SC_BACKWARDS_S = 60  # a Beacon whose spacecraft time is this far behind the previous one's: the clock restarted
 # Alerting Beacons already explained, by TinyGS id: listed as known instead of under ALERT.
