@@ -89,11 +89,13 @@ BOOT_EVENTS = ("version.FrameworkVersion", "version.LibraryVersions", "startupMa
 KNOWN_BOOTS = [  # (first, last) receipt time of boot events already explained
     (dt.datetime(2026, 12, 25, 7, 39, 40, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC)),
     (dt.datetime(2026, 12, 28, 13, 9, tzinfo=UTC), dt.datetime(2026, 12, 28, 13, 12, tzinfo=UTC)),  # v2.0.3 install
+    (dt.datetime(2026, 12, 29, 13, 21, tzinfo=UTC), dt.datetime(2026, 12, 29, 13, 27, tzinfo=UTC)),  # watchdog power cycle
 ]
 # Packet times of known boots' counter restarts (first post-boot Radio packets: 07:39:14Z, 12-28 13:09:06Z)
 KNOWN_BOOTS_PKT = [
     (dt.datetime(2026, 12, 25, 7, 38, tzinfo=UTC), dt.datetime(2026, 12, 25, 7, 41, tzinfo=UTC)),
     (dt.datetime(2026, 12, 28, 13, 8, tzinfo=UTC), dt.datetime(2026, 12, 28, 13, 11, tzinfo=UTC)),  # v2.0.3, 13:09:06Z
+    (dt.datetime(2026, 12, 29, 13, 20, tzinfo=UTC), dt.datetime(2026, 12, 29, 13, 23, tzinfo=UTC)),  # watchdog cycle, 13:21:51Z
 ]
 PKT_LAG_MAX = dt.timedelta(days=2)  # queued packets have arrived up to 7.5 h late; far more is a clock reset
 SC_BACKWARDS_S = 60  # a Beacon whose spacecraft time is this far behind the previous one's: the clock restarted
