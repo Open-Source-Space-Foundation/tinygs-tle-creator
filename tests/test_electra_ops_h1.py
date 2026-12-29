@@ -162,6 +162,37 @@ class KnownAlerts(unittest.TestCase):
             head = self.status(("b1", t, 1, 2, 10.5), events=[("e1", t)]).split("# TinyGS scraper status")[0]
         self.assertIn("did not decode", head)
 
+    def test_radio_bytes_sent_falling_alerts_in_packet_time_order(self):
+        t = eo.V202_BOOT + dt.timedelta(hours=1)
+        t0 = int(t.timestamp())
+
+        def radio(fid, rx_min, pkt, n):
+            return {"id": fid, "t": t + dt.timedelta(minutes=rx_min), "sc_time": None, "crc_ok": True, "fc": 0,
+                    "kinds": ["tlm11", "tlm8"], "n_stations": 1, "raw": "", "beacon": None,
+                    "bytes_sent": (t0 + pkt, n)}
+
+        steady = [radio("a", 0, 0, 1000), radio("b", 2, 60, 2000), radio("late", 3, 30, 1500), radio("dup", 4, 60, 2000)]  # late, queued and repeated packets
+        self.assertNotIn("# ALERT", self.head(extra=steady))
+        head = self.head(extra=steady + [radio("reset", 5, 200, 248)])  # the counter restarts: a reboot
+        self.assertIn("radio BytesSent fell from 2000 to 248", head)
+        clock_reset = self.head(extra=steady + [radio("rtc0", 5, -t0 + 600, 248)])  # stamped 1970: clock restarted
+        self.assertIn("far from its receipt: clock reset?", clock_reset)
+        undecoded = dict(radio("bad", 6, 300, 0), bytes_sent=None)
+        self.assertIn("Radio packet did not decode", self.head(extra=steady + [undecoded]))
+        self.assertNotIn("BytesSent fell", clock_reset)
+
+    def test_known_boot_counter_restart_is_not_an_alert_whenever_it_arrives(self):
+        pre = eo.KNOWN_BOOTS_PKT[0][0] - dt.timedelta(minutes=2)
+        post = dt.datetime(2026, 12, 25, 7, 39, 14, tzinfo=dt.timezone.utc)
+
+        def radio(fid, pkt, rx, n):
+            return {"id": fid, "t": rx, "sc_time": None, "crc_ok": True, "fc": 0, "kinds": ["tlm8"],
+                    "n_stations": 1, "raw": "", "beacon": None, "bytes_sent": (int(pkt.timestamp()), n)}
+
+        late = post + dt.timedelta(minutes=30)  # the first post-boot Radio packet reaches TinyGS late
+        head = self.head(extra=[radio("pre", pre, pre + dt.timedelta(seconds=35), 4061992), radio("post", post, late, 248)])
+        self.assertNotIn("# ALERT", head)
+
 
 if __name__ == "__main__":
     unittest.main()
